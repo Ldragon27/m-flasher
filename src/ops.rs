@@ -85,6 +85,7 @@ pub struct Plan {
     chip_preflight: bool,
     source_sha256: String,
     recovery_backup: Option<PathBuf>,
+    pub emulation: Option<crate::emulator::Test>,
 }
 
 impl Plan {
@@ -104,7 +105,7 @@ impl Plan {
             }
         }
         Ok(Plan { title, target, allowed, notes, warnings, sectors, chip_preflight: false,
-                  source_sha256: sha256_hex(current), recovery_backup: None })
+                  source_sha256: sha256_hex(current), recovery_backup: None, emulation: None })
     }
 
     pub fn recovery_backup(&self) -> Option<&Path> {
@@ -417,6 +418,8 @@ impl<F: Flash> Session<F> {
         let mut plan = Plan::new(format!("Install firmware {}", pkg.identity), &self.flash, target, allowed, notes, warnings)?;
         if board.key == "fm1" {
             let flash_id = self.dev.flash_id();
+            plan.emulation = crate::emulator::Chip::from_jedec(flash_id)
+                .and_then(|chip| crate::emulator::Test::for_package(raw, chip));
             let inspection = Inspection::read(&pkg, key);
             plan.notes.push(format!("Connected flash: {}. Firmware package scan:", flash_text(flash_id)));
             plan.notes.extend(inspection.evidence());

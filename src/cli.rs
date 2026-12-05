@@ -5,6 +5,7 @@
 //!           firmware PACKAGE.fwsc
 //!           recover
 //!           inspect-firmware PACKAGE.fwsc
+//!           test-firmware PACKAGE.fwsc --chip p25q80|uc25hq80 --emulator PATH
 //!           bootloader [--stock PACKAGE.fwsc | --file UBOOT.boot]
 //!           run-ram IMAGE --addr ADDR [--call OPCODE]... [--read ADDR:LEN -o OUT]
 //! options:  --device PATH  --board fm1|smk37  --backup-dir DIR  --yes
@@ -21,6 +22,7 @@ const USAGE: &str = "usage: m-flasher [find | download-mode [--port NAME] | rest
                  firmware PACKAGE.fwsc |
                  recover |
                  inspect-firmware PACKAGE.fwsc |
+                 test-firmware PACKAGE.fwsc --chip p25q80|uc25hq80 --emulator PATH |
                  bootloader [--stock PACKAGE.fwsc | --file UBOOT.boot] |
                  run-ram IMAGE --addr ADDR [--call OPCODE]... [--read ADDR:LEN -o OUT]]
        options: --device PATH  --board fm1|smk37  --backup-dir DIR  --yes
@@ -296,6 +298,7 @@ fn main(args: Vec<String>) -> Result<(), Error> {
     let mut keep_boot = false;
     let mut allow_unverified_chip = false;
     let mut port: Option<String> = None;
+    let (mut test_chip, mut emulator_path) = (None, None);
     let (mut ram_addr, mut calls, mut read_spec, mut output) = (None, vec![], None, None);
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -304,6 +307,8 @@ fn main(args: Vec<String>) -> Result<(), Error> {
             "--device" => device = Some(val("--device")?),
             "--board" => board = Some(val("--board")?),
             "--port" => port = Some(val("--port")?),
+            "--chip" => test_chip = Some(val("--chip")?),
+            "--emulator" => emulator_path = Some(PathBuf::from(val("--emulator")?)),
             "--backup-dir" => backup_dir = PathBuf::from(val("--backup-dir")?),
             "--stock" => stock = Some(val("--stock")?),
             "--file" => file = Some(val("--file")?),
@@ -351,6 +356,27 @@ fn main(args: Vec<String>) -> Result<(), Error> {
     }
     if port.is_some() && cmd != "download-mode" {
         return Err(Error::Refused(format!("--port is for download-mode\n{USAGE}")));
+    }
+    if cmd == "test-firmware" {
+        use crate::emulator::{Chip, Outcome, Test};
+        let [_, path] = pos.as_slice() else {
+            return Err(Error::Refused(USAGE.into()));
+        };
+        let chip = test_chip.as_deref().and_then(Chip::parse)
+            .ok_or_else(|| Error::Refused("use --chip p25q80 or --chip uc25hq80".into()))?;
+        let emulator_path = emulator_path.or_else(|| std::env::var_os("FM1_LIVE").map(PathBuf::from))
+            .ok_or_else(|| Error::Refused("supply the fm1-live 0.5.1 executable with --emulator PATH or FM1_LIVE".into()))?;
+        let test = Test::for_package(&read(path)?, chip)
+            .ok_or_else(|| Error::Refused(crate::emulator::UNSUPPORTED.into()))?;
+        let report = test.run(std::path::Path::new(path), &emulator_path);
+        return match report.outcome {
+            Outcome::Passed => { println!("{}", report.details); Ok(()) }
+            Outcome::Failed => { println!("{}", report.details); Err(Error::Io("Emulated autosave failed.".into())) }
+            Outcome::Inconclusive => Err(Error::Io(report.details)),
+        };
+    }
+    if test_chip.is_some() || emulator_path.is_some() {
+        return Err(Error::Refused("--chip and --emulator are for test-firmware".into()));
     }
     if cmd == "inspect-firmware" {
         let [_, path] = pos.as_slice() else {

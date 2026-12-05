@@ -2,7 +2,8 @@
 //! a fixed 1536 x 1024 board scaled to the window. All state comes from the
 //! controller; this module only draws it and turns clicks into actions.
 
-use crate::controller::{AlertKind, BootSource, Controller, FileKind, Mark, Mode, Phase, PlanKind, Shared, Stage};
+use crate::controller::{AlertKind, BootSource, Controller, Emulation, FileKind, Mark, Mode, Phase, PlanKind, Shared, Stage};
+use crate::emulator::Outcome;
 use crate::sectormap::{Region, region_ranges};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Mesh, Pos2, Rect, Sense,
@@ -720,17 +721,42 @@ impl App {
                     let mut b = vec![(format!("{}: writes {} sectors ({} KiB): {}", plan.title, plan.count, plan.count * 4, plan.ranges), INK)];
                     b.extend(plan.notes.iter().filter(|n| !n.starts_with("Installs ")).map(|n| (n.clone(), INK)));
                     b.extend(plan.warnings.iter().map(|w| (format!("⚠ {w}"), WARN)));
+                    let simulation = st.emulation.filter(|(r, _)| *r == revision).map(|(_, status)| status);
+                    let mut buttons = vec![("CANCEL", 0)];
+                    if plan.can_emulate {
+                        match simulation {
+                            Some(Emulation::Running) => b.push(("Testing Clipper autosave on the emulated flash chip…".into(), MINT)),
+                            Some(Emulation::Finished(Outcome::Passed)) => b.push((
+                                "Emulated autosave passed. The edit survived a reboot in fm1-live 0.5.1.".into(), MINT)),
+                            Some(Emulation::Finished(Outcome::Failed)) => b.push((
+                                "Emulated autosave failed on this chip. Saved changes may be lost.".into(), WARN)),
+                            Some(Emulation::Finished(Outcome::Inconclusive)) => {
+                                b.push(("The emulator returned no verdict. Check the log and retry.".into(), WARN));
+                                buttons.push(("RETRY TEST", 11));
+                            }
+                            None => {
+                                b.push(("Test Clipper autosave and reboot on this chip in fm1-live 0.5.1.".into(), INK));
+                                buttons.push(("TEST AUTOSAVE", 11));
+                            }
+                        }
+                    } else if plan.needs_chip_ack {
+                        b.push((crate::emulator::UNSUPPORTED.into(), DIM));
+                    }
                     b.push((match &st.backup_saved {
                         _ if st.mode == Mode::Firmware => "A full backup is checked or saved before writing. Every write is verified.".into(),
                         Some(n) => format!("Backup of this session: {n}; everything written is read back and verified."),
                         None => "A full backup of the unit is saved first; everything written is read back and verified.".into(),
                     }, MINT));
                     b.push(("Do not unplug or switch off the unit while it writes.".into(), BAD));
-                    if plan.needs_chip_ack && !chip_acknowledged {
+                    if plan.can_emulate && st.busy {
+                        ("EMULATOR PREFLIGHT", b, vec![("CLOSE", 0)])
+                    } else if plan.needs_chip_ack && !chip_acknowledged {
                         b.push(("Check the maker's chip support. Continue only if you accept the risk of lost saves or failed updates.".into(), WARN));
-                        ("CHIP SUPPORT UNVERIFIED", b, vec![("CANCEL", 0), ("CONTINUE TO REVIEW", 10)])
+                        buttons.push(("CONTINUE TO REVIEW", 10));
+                        ("CHIP SUPPORT UNVERIFIED", b, buttons)
                     } else {
-                        ("REVIEW", b, vec![("CANCEL", 0), ("WRITE", 2)])
+                        buttons.push(("WRITE", 2));
+                        ("REVIEW", b, buttons)
                     }
                 }
                 Dialog::About => ("ABOUT", vec![
@@ -840,6 +866,10 @@ impl App {
                 } else if *code == 10 {
                     if let Dialog::Review { chip_acknowledged, .. } = &mut self.dialog {
                         *chip_acknowledged = true;
+                    }
+                } else if *code == 11 {
+                    if let Dialog::Review { revision, .. } = self.dialog {
+                        ctl.run_emulation(revision);
                     }
                 } else {
                     match code {

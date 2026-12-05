@@ -8,6 +8,7 @@
 mod boards;
 mod cli;
 mod controller;
+mod emulator;
 mod firmware_compat;
 mod fonts;
 mod formats;

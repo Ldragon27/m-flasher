@@ -5,6 +5,7 @@
 
 use crate::boards::{BOARDS, CHIP_KEY, flash_text};
 use crate::cli::default_backup_dir;
+use crate::emulator;
 use crate::formats::SECTOR;
 use crate::jl::{Connection, Flash};
 use crate::ops::{Error, Event, Plan, Session, bundled_bootloader};
@@ -86,6 +87,13 @@ pub struct PlanView {
     pub ready: bool,
     pub revision: u64,
     pub needs_chip_ack: bool,
+    pub can_emulate: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Emulation {
+    Running,
+    Finished(emulator::Outcome),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -130,6 +138,7 @@ pub struct Shared {
     pub pct: f32,
     pub cur: Option<usize>,
     pub plan: Option<PlanView>,
+    pub emulation: Option<(u64, Emulation)>,
     pub alert: Option<(AlertKind, String)>,
     pub log: Vec<String>,
     pub backups: Vec<BackupInfo>,
@@ -175,6 +184,7 @@ pub struct Controller {
     shared: Arc<Mutex<Shared>>,
     unit: Arc<Mutex<Option<Unit>>>,
     plan: Arc<Mutex<Option<Plan>>>,
+    emulator_path: Arc<Mutex<Option<PathBuf>>>,
     /// The unit M-Flasher had no rights to open (the system's dialog for
     /// administrator rights cancelled, Linux's udev rule missing), or on
     /// Windows could not open at all: not tried, nor asked about, again every
@@ -221,6 +231,7 @@ impl Controller {
                 pct: 0.0,
                 cur: None,
                 plan: None,
+                emulation: None,
                 alert: None,
                 log: vec![],
                 backups: vec![],
@@ -238,6 +249,7 @@ impl Controller {
             })),
             unit: Arc::new(Mutex::new(None)),
             plan: Arc::new(Mutex::new(None)),
+            emulator_path: Arc::new(Mutex::new(std::env::var_os("FM1_LIVE").map(PathBuf::from))),
             declined: Arc::new(Mutex::new(None)),
             suggested: Arc::new(Mutex::new(vec![])),
             failures: Arc::new(Mutex::new((String::new(), 0))),
@@ -467,6 +479,7 @@ impl Controller {
             s.device = None;
             s.phase = Phase::Waiting;
             s.plan = None;
+            s.emulation = None;
             s.marks.clear();
             s.map = vec![Region::Free; 256];
             s.stage = [Stage::Idle; 4];
@@ -606,7 +619,7 @@ impl Controller {
             c.with(|s| {
                 s.marks.clear();
                 s.plan = Some(PlanView { kind: PlanKind::Need, title: what.into(), count: 0, ranges: String::new(),
-                                         short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false });
+                                         short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false, can_emulate: false });
             });
         };
         let read = |k: &str| -> Option<Result<Vec<u8>, Error>> {
@@ -621,7 +634,7 @@ impl Controller {
                     s.plan = Some(PlanView { kind: PlanKind::Backup, title: "Save a full backup".into(), count: 0,
                         ranges: "0x00000-0xFFFFF".into(), short: String::new(),
                         notes: vec![format!("Reads all 256 sectors (1 MiB) into {dir}; writes nothing to the unit.")],
-                        warnings: vec![], ready: true, revision, needs_chip_ack: false });
+                        warnings: vec![], ready: true, revision, needs_chip_ack: false, can_emulate: false });
                 });
                 return;
             }
@@ -667,7 +680,7 @@ impl Controller {
                 };
                 let view = PlanView { kind: PlanKind::Write, title: plan.title.clone(), count: plan.sectors.len(),
                     ranges, short, notes: plan.notes.clone(), warnings: plan.warnings.clone(), ready: !plan.sectors.is_empty(),
-                    revision, needs_chip_ack: plan.needs_chip_ack() };
+                    revision, needs_chip_ack: plan.needs_chip_ack(), can_emulate: plan.emulation.is_some() };
                 let marks = plan.sectors.iter().map(|a| (a / SECTOR, Mark::Change)).collect();
                 if !plan.sectors.is_empty() {
                     self.log(format!("Plan: {} · {} sectors · {}", plan.title, plan.sectors.len(), view.short));
@@ -685,7 +698,7 @@ impl Controller {
                 self.with(|s| {
                     s.marks.clear();
                     s.plan = Some(PlanView { kind: PlanKind::Refused, title: text.clone(), count: 0, ranges: String::new(),
-                                             short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false });
+                                             short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false, can_emulate: false });
                     s.alert = Some((AlertKind::Refused, text));
                 });
             }
@@ -824,6 +837,34 @@ impl Controller {
                 s.backup_saved = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 s.alert = Some((AlertKind::Done, format!("Backup saved:\n{}", path.display())));
             });
+            Ok(())
+        });
+    }
+
+    pub fn run_emulation(&self, revision: u64) {
+        self.work_if("emulator preflight", |s| {
+            s.phase == Phase::Ready && self.picking.load(Ordering::SeqCst) == 0
+                && self.choices.load(Ordering::SeqCst) == revision
+                && s.plan.as_ref().is_some_and(|p| p.ready && p.can_emulate && p.revision == revision)
+        }, move |c| {
+            let test = c.plan.lock().unwrap().as_ref().and_then(|p| p.emulation);
+            let firmware = c.with(|s| s.files.get("firmware").cloned());
+            let (Some(test), Some(firmware)) = (test, firmware) else { return Ok(()) };
+            let emulator = c.emulator_path.lock().unwrap().clone();
+            let emulator = emulator.or_else(|| rfd::FileDialog::new()
+                .set_title("Choose the fm1-live 0.5.1 executable").pick_file());
+            let Some(emulator) = emulator else { return Ok(()) };
+            c.with(|s| s.emulation = Some((revision, Emulation::Running)));
+            c.log("Running Clipper autosave in fm1-live on the connected chip model.".into());
+            let result = test.run(&firmware, &emulator);
+            let keep_path = result.outcome != emulator::Outcome::Inconclusive;
+            *c.emulator_path.lock().unwrap() = keep_path.then_some(emulator);
+            c.log(match result.outcome {
+                emulator::Outcome::Passed => "Emulated Clipper autosave passed.".into(),
+                emulator::Outcome::Failed => "Emulated Clipper autosave failed on this chip.".into(),
+                emulator::Outcome::Inconclusive => result.details,
+            });
+            c.with(|s| s.emulation = Some((revision, Emulation::Finished(result.outcome))));
             Ok(())
         });
     }

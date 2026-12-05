@@ -89,6 +89,14 @@ post-install boot check remain to be verified.
 
 ### Emulated Clipper regression
 
+The native **Test Autosave** action in firmware review uses the connected
+unit's JEDEC ID and only runs for the two Clipper release hashes. The CLI
+exposes the same check with `test-firmware`. The runner requires fm1-live
+0.5.1, verifies the package hash again, and emulates an isolated copy. The
+review retains the result for that plan revision and still requires chip
+acknowledgement. A persistent evidence cache and scenarios for additional
+firmware are future work.
+
 Run [`scripts/test-clipper-autosave.py`](../scripts/test-clipper-autosave.py) with the Apple Silicon `fm1-live` binary from [fm1-emu 0.5.1](https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.5.1) and a [Clipper release package](https://github.com/isod89/clipper-fm1/releases):
 
 ```sh
@@ -103,6 +111,12 @@ The test uses a fresh virtual flash for each idle control and edited run. It cha
 | 1.3.1 | Change restored | Change restored |
 
 This is a regression test for those Clipper releases and their screen layout. It exercises the emulated autosave path. The updater and physical-device behavior require their own verification. The generic [fm1-chiptest](https://github.com/kidbee85-beep/fm1-chiptest) can check packages whose Save button commits directly, but its exit code alone is insufficient for a firmware that opens a menu on Save.
+
+On December 5, 2026, the Mac GUI detected the connected FM-1's newer
+`0xB36014` flash and selected UC25HQ80 for the autosave test. The review
+reported a failure for Clipper 1.3 and a pass for 1.3.1. Selecting the second
+package reset the first result. After the pass, the GUI showed a separate
+write confirmation. The acceptance test stopped before any flash write.
 
 ### Emulated updater staging
 

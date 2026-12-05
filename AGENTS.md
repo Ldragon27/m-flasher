@@ -2,11 +2,20 @@
 
 M-Flasher is part of the wider M-VAVE project. It backs up and restores flash, installs `.fwsc` firmware, and replaces bootloaders on the FM-1, Fame MiniFM, and SMK-37 Pro / Elite. This reference was checked against `41a9767` (Cargo version `0.12.1`). Use the current source for behavior that has changed since that revision.
 
-## Automation by default
+## Development workflow
 
+- Work in small Agile increments. Agree on observable acceptance criteria for the current step, implement it, and verify the actual Mac GUI workflow with Lorenzo before starting the next phase. Use CLI and automated checks to support the GUI review. Record the observed results and any blockers in the [firmware preflight plan](docs/firmware-preflight-plan.md).
 - When planning work, prioritize automation. Define observable pass/fail criteria and identify the existing test, script, or CI job that can exercise them. Record any checks that need physical hardware or human input.
+- Add project source, test code, and documentation to Git. Put local app builds, downloaded emulator binaries, and firmware packages in a new dedicated folder under this M-Flasher project in Projects. Keep these local test files out of Git.
 - When writing code, favor repeatable commands and deterministic fixtures. Reuse the existing harness and run the relevant checks before calling the work complete. If a check depends on unavailable hardware or tools, record what ran and what remains unverified.
 - For firmware compatibility, prefer tests that execute the save and update paths and assert their results. Use source-level tests or emulated flash where practical, and keep physical-device verification explicit. Use literal-ID scans as supporting evidence.
+
+## Firmware workflow priorities
+
+- Keep M-Flasher as the unified Mac UI for firmware preflight, compatible release selection or repair, installation, and recovery. Automate package inspection, test execution, backup verification, and recovery preparation. Keep device writes and restores behind separate user confirmation.
+- Determine chip support automatically from the exact firmware package where evidence permits. Exercise flash-handling behavior when possible and show when support remains inconclusive. Offer a maker-provided compatible release or a reviewed, tested repair when available. Require a fresh preflight for the selected output.
+- Prioritize verified same-unit backup and recovery through ROM download mode. For preflight acceptance, run the emulator from the actual GUI and stop at the write confirmation.
+- Lorenzo has the newer FM-1 flash variant (`0xB36014`, UC25HQ80). Use it for physical checks and use the emulator or fixtures for the original chip until original-chip hardware is available. Record which checks ran on hardware and which ran in simulation.
 
 ## Fork and primary platform
 

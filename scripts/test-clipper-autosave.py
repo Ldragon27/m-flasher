@@ -67,17 +67,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fm1-live", type=Path, required=True)
     parser.add_argument("--chip", choices=CHIPS, action="append", help="repeat for both chips, or omit to test both")
+    parser.add_argument("--expected-sha256", help="require this exact input package")
     parser.add_argument("firmware", type=Path)
     args = parser.parse_args()
     firmware, emulator = args.firmware.resolve(), args.fm1_live.resolve()
     chips = list(dict.fromkeys(args.chip or CHIPS))
     try:
-        digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
+        raw = firmware.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if args.expected_sha256 and digest != args.expected_sha256:
+            raise ValueError("the package changed after review. Choose it again to make a fresh plan")
+        version = subprocess.run([str(emulator), "--version"], check=True, capture_output=True, text=True, timeout=5)
+        if version.stdout.split()[:2] != ["fm1-live", "0.5.1"]:
+            raise ValueError("this scenario requires fm1-live 0.5.1")
         with tempfile.TemporaryDirectory(prefix="clipper-autosave-") as scratch:
+            snapshot = Path(scratch) / "firmware.fwsc"
+            snapshot.write_bytes(raw)
             with ThreadPoolExecutor(max_workers=len(chips)) as pool:
-                jobs = [pool.submit(run_chip, emulator, firmware, Path(scratch) / chip, chip) for chip in chips]
+                jobs = [pool.submit(run_chip, emulator, snapshot, Path(scratch) / chip, chip) for chip in chips]
                 results = [job.result() for job in jobs]
-    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        if any(not result["checks"]["input_changed_display"] for result in results):
+            raise ValueError("the emulated controls did not produce the expected panel edit")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(2, f"Inconclusive: {error}\n")
     print(json.dumps({"firmware": firmware.name, "sha256": digest, "results": results}, indent=2))
     return 0 if all(result["pass"] for result in results) else 1

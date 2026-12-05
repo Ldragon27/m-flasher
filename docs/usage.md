@@ -154,6 +154,29 @@ requires a separate acknowledgement in the window or `--allow-unverified-chip`
 on the command line. Each FM-1 firmware write needs a verified backup of the
 current flash.
 
+### Test Clipper autosave before flashing
+
+With an FM-1 in download mode, choose the original Clipper 1.3 or 1.3.1
+`.fwsc` and open **Review & Flash**. Choose **Test Autosave** and select the
+`fm1-live` 0.5.1 executable the first time. The test needs Python 3 on the
+app's `PATH`. If you launch M-Flasher from Terminal, you can set `FM1_LIVE`
+to the full executable path to skip the picker.
+
+M-Flasher selects the emulated chip from the connected FM-1's JEDEC ID and
+checks whether a patch edit persists across an emulated reboot. It matches
+the two covered releases by SHA-256. An unavailable runner, a timeout, or
+a changed package produces no verdict. The test uses virtual flash and
+leaves the physical FM-1 untouched. The result covers Clipper autosave.
+Updater behavior and hardware verification still require separate tests.
+
+Run the same check without a connected FM-1 using the newer-chip setting:
+
+```sh
+m-flasher test-firmware Clipper.fwsc --chip uc25hq80 --emulator /path/to/fm1-live
+```
+
+Use `--chip p25q80` to check the original chip.
+
 ### Recover an interrupted FM-1 install
 
 Reconnect the same FM-1 in ROM download mode. If M-Flasher finds a partial
