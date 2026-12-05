@@ -180,13 +180,30 @@ Use `--chip p25q80` to check the original chip.
 ### Select the compatible Clipper release
 
 On an FM-1 with the newer flash chip, reviewing the exact Clipper 1.3
-release offers **Use 1.3.1**. Get the official `.fwsc` from the
+release offers **Use 1.3.1**. M-Flasher uses a verified copy in the same
+folder when available. Otherwise it downloads the official `.fwsc` over
+HTTPS using `curl`, checks its SHA-256, and saves it alongside the original
+package. If the download or save fails, choose a local copy from the
 [Clipper 1.3.1 release page](https://github.com/isod89/clipper-fm1/releases/tag/v1.3.1).
-Keep both packages in the same folder for automatic lookup, or choose the
-downloaded replacement in the file picker. M-Flasher checks its SHA-256
-against the tested release, then opens a fresh review. Run **Test Autosave**
-again on the replacement before deciding whether to continue to the write
-confirmation.
+After selection, M-Flasher opens a fresh review. Run **Test Autosave** again
+on the replacement before deciding whether to continue to the write confirmation.
+
+#### Prepare Clipper 1.3.1 offline
+
+If you already have both official release packages, generate the offline
+delta once. Save it beside the 1.3 package you intend to review.
+
+```sh
+python3 scripts/make-clipper-delta.py clipper-1.3.fwsc clipper-1.3.1.fwsc \
+  /path/to/test-folder/clipper-1.3-to-1.3.1.delta
+```
+
+When you choose **Use 1.3.1**, M-Flasher first looks for a verified 1.3.1
+package. If it finds only the local delta, it checks the original package
+and delta SHA-256 values, then reconstructs the official 1.3.1 package.
+M-Flasher saves the result separately only if its SHA-256 matches the
+tested release. It opens a fresh review. This route requires no network
+after you have the delta and original package.
 
 ### Recover an interrupted FM-1 install
 

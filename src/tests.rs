@@ -267,6 +267,60 @@ fn clipper_replacement_requires_the_reviewed_package_and_newer_chip() {
 }
 
 #[test]
+fn clipper_download_verifies_before_saving_and_never_replaces_an_existing_file() {
+    use crate::firmware_compat::ClipperRelease::V131;
+
+    let official = need!("clipper-1.3.1.fwsc");
+    let s = session(image_016(b"FM-1_016"));
+    let folder = &s.backup_dir;
+    std::fs::create_dir_all(folder).unwrap();
+    let original_path = folder.join("clipper-1.3.1.fwsc");
+    let mut tampered = official.clone();
+    tampered[0] ^= 1;
+    assert!(V131.save_verified(folder, &tampered).is_err());
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+    std::fs::write(&original_path, &tampered).unwrap();
+
+    let saved = V131.save_verified(folder, &official).unwrap();
+    assert_ne!(saved, original_path);
+    assert_eq!(std::fs::read(&original_path).unwrap(), tampered);
+    assert_eq!(V131.read_verified(&saved).unwrap(), official);
+    assert_eq!(V131.save_verified(folder, &official).unwrap(), saved);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn clipper_offline_recipe_requires_exact_inputs_and_reconstructs_the_tested_release() {
+    use crate::firmware_repair::{DELTA_FILE, prepare_clipper};
+
+    let original = need!("clipper-1.3.fwsc");
+    let expected = need!("clipper-1.3.1.fwsc");
+    let mut delta = need!("repair-check/clipper-1.3-to-1.3.1.delta");
+    let s = session(image_016(b"FM-1_016"));
+    let folder = &s.backup_dir;
+    std::fs::create_dir_all(folder).unwrap();
+    let source = folder.join("original.fwsc");
+    std::fs::write(&source, &expected).unwrap();
+    let patch = folder.join(DELTA_FILE);
+    std::fs::write(&patch, &delta).unwrap();
+    assert!(prepare_clipper(&source, folder).is_err());
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 2);
+
+    std::fs::write(&source, &original).unwrap();
+    delta[0] ^= 1;
+    std::fs::write(&patch, &delta).unwrap();
+    assert!(prepare_clipper(&source, folder).is_err());
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 2);
+
+    delta[0] ^= 1;
+    std::fs::write(&patch, &delta).unwrap();
+    let output = prepare_clipper(&source, folder).unwrap().unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), expected);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn firmware_inspector_keeps_app_and_update_loader_evidence_separate() {
     use crate::firmware_compat::Inspection;
 

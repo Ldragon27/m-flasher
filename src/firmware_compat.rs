@@ -2,8 +2,12 @@
 
 use crate::boards::FM1;
 use crate::formats::{BOOT_AREA, Package, app_read, app_table, crc16, sha256_hex};
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const CLIPPER_131_ASSET: &str =
+    "https://github.com/isod89/clipper-fm1/releases/download/v1.3.1/clipper-1.3.1.fwsc";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipperRelease {
@@ -35,7 +39,7 @@ impl ClipperRelease {
         }
     }
 
-    fn package_len(self) -> usize {
+    pub(crate) fn package_len(self) -> usize {
         match self {
             Self::V13 => 610_072,
             Self::V131 => 610_105,
@@ -44,16 +48,22 @@ impl ClipperRelease {
 
     pub fn read_verified(self, path: &Path) -> Result<Vec<u8>, crate::ops::Error> {
         let io = |e| crate::ops::Error::Io(format!("cannot read {}: {e}", path.display()));
-        let file = std::fs::File::open(path).map_err(io)?;
         let len = self.package_len();
-        let mut raw = Vec::with_capacity(len);
-        file.take(len as u64 + 1).read_to_end(&mut raw).map_err(io)?;
-        if raw.len() == len && sha256_hex(&raw) == self.sha256() {
-            Ok(raw)
-        } else {
-            Err(crate::ops::Error::Refused(format!(
-                "{} does not match the SHA-256 of the tested {} release.", path.display(), self.title())))
+        let metadata = std::fs::metadata(path).map_err(io)?;
+        if metadata.is_file() && metadata.len() == len as u64 {
+            let file = std::fs::File::open(path).map_err(io)?;
+            let mut raw = Vec::with_capacity(len);
+            file.take(len as u64 + 1).read_to_end(&mut raw).map_err(io)?;
+            if self.matches_bytes(&raw) {
+                return Ok(raw);
+            }
         }
+        Err(crate::ops::Error::Refused(format!(
+            "{} does not match the SHA-256 of the tested {} release.", path.display(), self.title())))
+    }
+
+    fn matches_bytes(self, raw: &[u8]) -> bool {
+        raw.len() == self.package_len() && sha256_hex(raw) == self.sha256()
     }
 
     pub fn find_in(self, folder: &Path) -> Option<PathBuf> {
@@ -63,6 +73,69 @@ impl ClipperRelease {
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fwsc"))
                 && self.read_verified(path).is_ok())
+    }
+
+    pub fn download_in(self, folder: &Path) -> Result<PathBuf, crate::ops::Error> {
+        use crate::ops::Error;
+
+        let url = match self {
+            Self::V131 => CLIPPER_131_ASSET,
+            Self::V13 => return Err(Error::Refused("No download is configured for this release.".into())),
+        };
+        let len = self.package_len();
+        let io = |e| Error::Io(format!("Could not download {}: {e}", self.title()));
+        let curl = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
+        let mut child = Command::new(curl)
+            .args(["--disable", "--silent", "--fail", "--location", "--proto", "=https", "--proto-redir",
+                   "=https", "--max-redirs", "4", "--connect-timeout", "8", "--max-time", "25", "--max-filesize"])
+            .arg(len.to_string()).arg(url)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(io)?;
+        let mut raw = Vec::with_capacity(len + 1);
+        let read = child.stdout.take().unwrap().take(len as u64 + 1).read_to_end(&mut raw);
+        if read.is_err() || raw.len() > len {
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(io)?;
+        read.map_err(io)?;
+        if !status.success() {
+            return Err(Error::Io(format!("{} download failed ({status}).", self.title())));
+        }
+        self.save_verified(folder, &raw)
+    }
+
+    pub(crate) fn save_verified(self, folder: &Path, raw: &[u8]) -> Result<PathBuf, crate::ops::Error> {
+        use crate::ops::Error;
+
+        if !self.matches_bytes(raw) {
+            return Err(Error::Refused(format!("Package did not match the tested {} release SHA-256.", self.title())));
+        }
+        let stem = match self {
+            Self::V13 => "clipper-1.3",
+            Self::V131 => "clipper-1.3.1",
+        };
+        for n in 1..=1000 {
+            let name = if n == 1 { format!("{stem}.fwsc") } else { format!("{stem}-{n}.fwsc") };
+            let path = folder.join(name);
+            let io = |e| Error::Io(format!("Cannot save {}: {e}", path.display()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let result = file.write_all(raw).and_then(|()| file.sync_all());
+                    drop(file);
+                    if let Err(e) = result {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(io(e));
+                    }
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if self.read_verified(&path).is_ok() {
+                        return Ok(path);
+                    }
+                }
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Err(Error::Io(format!("No available filename for {} in {}.", self.title(), folder.display())))
     }
 }
 

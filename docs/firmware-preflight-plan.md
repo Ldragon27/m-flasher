@@ -54,16 +54,35 @@ The [inspection script](../scripts/inspect-firmware.sh) runs without a connected
 
 The native app offers the maker's Clipper 1.3.1 release when the reviewed
 package matches the Clipper 1.3 SHA-256 and the connected chip is UC25HQ80.
-It searches the selected package's folder, verifies the candidate against
-the tested 1.3.1 SHA-256, and opens a new review. A file picker handles
-packages in another folder. The new review starts with a fresh acknowledgement
-and emulator status. Source patching and network downloads are future work.
+It searches the selected package's folder, then tries the pinned local
+delta before downloading the GitHub release asset over HTTPS. M-Flasher checks the tested 1.3.1 SHA-256
+before saving a download. It preserves existing files and shows a local file
+picker after a download or save failure. The new review starts with a fresh
+acknowledgement and emulator status. Source patching is future work.
 
 Mac GUI acceptance on December 5, 2026 used a connected UC25HQ80 FM-1.
 **Use 1.3.1** located the package next to 1.3 and opened a fresh review
 automatically. A fresh autosave test passed from that review, and the
 acceptance run ended before writing. The fixture test rejected a modified copy and
 confirmed that the original Puya chip receives no replacement offer.
+
+A separate Mac GUI run started with only 1.3 in the test folder.
+**Use 1.3.1** downloaded the official asset and opened a fresh review.
+Both files' SHA-256 values matched the expected releases, and autosave
+passed on the downloaded package. The run ended before writing to flash.
+
+The offline recipe in [`scripts/make-clipper-delta.py`](../scripts/make-clipper-delta.py)
+reconstructs the official `v1.3.1` release, which the maker traces to commit
+`7bc15a9`. It publishes no new firmware build. The original package, delta,
+and output each have an exact pinned SHA-256. Generate the delta locally
+from the two official packages and keep it in the local project test
+folder. The fixture test covers wrong input, a modified delta, and
+byte-for-byte equality with the official output.
+
+Mac GUI acceptance started with only Clipper 1.3 and the local delta in
+the test folder. **Use 1.3.1** prepared the byte-identical release, opened
+a fresh review, and left the original package intact. Autosave passed in
+the emulator for the connected FM-1's chip. The run ended before writing.
 
 Put this before confirmation, so the preview and backup are tied to the package the user will actually install. Start by offering a maker-provided compatible release of the same project. For example, Felucca documents newer-chip support starting with 1.8.2. Show the exact replacement version before the user selects it. [Felucca release guidance](https://github.com/hugelton/Felucca)
 

@@ -751,7 +751,7 @@ impl App {
                         b.push((crate::emulator::UNSUPPORTED.into(), DIM));
                     }
                     if let Some(release) = plan.replacement {
-                        b.push((format!("{} is available from the maker for this chip. Its autosave passed in the emulator.", release.title()), MINT));
+                        b.push((format!("{} passed the emulated autosave test. Use a local copy, apply a local delta, or download it.", release.title()), MINT));
                         buttons.push(("USE 1.3.1", 12));
                     }
                     b.push((match &st.backup_saved {

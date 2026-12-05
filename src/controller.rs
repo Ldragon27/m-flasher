@@ -866,11 +866,36 @@ impl Controller {
         self.work_if("choosing a compatible release", |s| {
             self.current_firmware_review(s, revision) && s.plan.as_ref().and_then(|p| p.replacement) == Some(release)
         }, move |c| {
-            let path = c.with(|s| s.files.get("firmware").cloned());
-            let folder = path.as_deref().and_then(Path::parent).unwrap_or_else(|| Path::new("."));
-            let replacement = release.find_in(folder).or_else(|| rfd::FileDialog::new()
-                .set_title(format!("Choose the official {} firmware package", release.title()))
-                .set_directory(folder).add_filter("Firmware packages", &["fwsc"]).pick_file());
+            let Some(path) = c.with(|s| s.files.get("firmware").cloned()) else { return Ok(()) };
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let local = release.find_in(folder).or_else(|| {
+                if release != ClipperRelease::V131 {
+                    return None;
+                }
+                match crate::firmware_repair::prepare_clipper(&path, folder) {
+                    Ok(Some(repaired)) => {
+                        c.log("Prepared Clipper 1.3.1 with the verified offline delta.".into());
+                        Some(repaired)
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        c.log(format!("Could not apply the Clipper delta. {e}"));
+                        None
+                    }
+                }
+            });
+            let replacement = local.or_else(|| {
+                c.log(format!("Downloading the official {} package.", release.title()));
+                match release.download_in(folder) {
+                    Ok(path) => Some(path),
+                    Err(e) => {
+                        c.log(format!("{e} Choose a local package to continue."));
+                        rfd::FileDialog::new()
+                            .set_title(format!("Download unavailable. Choose the official {} package", release.title()))
+                            .set_directory(folder).add_filter("Firmware packages", &["fwsc"]).pick_file()
+                    }
+                }
+            });
             let Some(replacement) = replacement else { return Ok(()) };
             release.read_verified(&replacement)?;
             let selected = c.with(|s| {

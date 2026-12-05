@@ -10,6 +10,7 @@ mod cli;
 mod controller;
 mod emulator;
 mod firmware_compat;
+mod firmware_repair;
 mod fonts;
 mod formats;
 mod jl;
