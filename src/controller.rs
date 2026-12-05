@@ -221,7 +221,8 @@ fn now() -> String {
 impl Controller {
     pub fn new(ctx: egui::Context) -> Controller {
         let open_version = bundled_bootloader(BOARDS[1]).map(|(_, v)| v).unwrap_or_else(|_| "?".into());
-        let backup_dir = default_backup_dir();
+        let backup_dir = std::env::var_os("MFLASHER_BACKUP_DIR")
+            .filter(|dir| !dir.is_empty()).map(PathBuf::from).unwrap_or_else(default_backup_dir);
         let c = Controller {
             shared: Arc::new(Mutex::new(Shared {
                 phase: Phase::Waiting,

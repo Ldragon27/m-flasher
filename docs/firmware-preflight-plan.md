@@ -96,6 +96,20 @@ Avoid a generic chip-ID search and replace in compiled packages. The app, rescue
 
 ## Recovery flow
 
+The December 5, 2026 Mac GUI backup-only acceptance run saved a full
+1,048,576-byte image from a newer-chip FM-1 running stock 015. The backup
+sidecar recorded a flash UID and the `0xB36014` JEDEC ID. An independent
+SHA-256 calculation matched the sidecar. The GUI accepted the backup in
+the same session and reported zero sectors to write. The run stopped at
+that preview. Physical erase, restore, and reboot verification are pending.
+
+With Lorenzo's approval, the Mac GUI then installed the verified Clipper
+1.3.1 package on that unit. It recorded the pre-install backup and verified
+all 143 application sectors at `0x04000..0x93000` (exclusive upper bound)
+after writing. The bootloader region was outside the write plan.
+Lorenzo confirmed that Clipper booted and that a working-patch edit
+persisted across a physical power cycle.
+
 Offer **Restore pre-install backup** after a write failure and in the recent backups view after restart. Keep the reference across reconnects using the existing backup sidecar and unit ID when available. Reopen the unit in ROM download mode, freshly read the flash, and run the existing restore planner and checksum check. Show the chosen backup and require restore confirmation. When a backup's unit identity is uncertain, leave selection and confirmation with the user.
 
 If the device cannot enter download mode through the running firmware, show the existing hardware and bootloader options appropriate to that unit. If the Mac cannot see the ROM device, explain why restore is unavailable and link the [FM-1 recovery guide](https://thefirmwarehub.com/tools/rescue/). Restoration starts only after the device is visible and the backup is validated.

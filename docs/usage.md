@@ -234,6 +234,8 @@ instead, or install the firmware and then put back the stock bootloader.
 
 Backups go to `Documents/M-Flasher/backups` in your home folder; the
 **Backups** link at the top of the window opens it.
+To use a different folder in the desktop app, set `MFLASHER_BACKUP_DIR`
+to its absolute path before launching M-Flasher.
 
 ## The flash map
 
