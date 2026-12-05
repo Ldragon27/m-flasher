@@ -84,6 +84,8 @@ pub struct PlanView {
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
     pub ready: bool,
+    pub revision: u64,
+    pub needs_chip_ack: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -459,6 +461,7 @@ impl Controller {
         *self.unit.lock().unwrap() = None;
         *self.plan.lock().unwrap() = None;
         self.with(|s| {
+            self.choices.fetch_add(1, Ordering::SeqCst);
             s.device = None;
             s.phase = Phase::Waiting;
             s.plan = None;
@@ -564,11 +567,12 @@ impl Controller {
     // ---- planning ----
 
     fn replan_now(&self) {
-        let (mode, files, keep_boot, src) = {
+        let (mode, files, keep_boot, src, revision) = {
             let s = self.shared.lock().unwrap();
             // (choices change under this lock)
-            self.planned.store(self.choices.load(Ordering::SeqCst), Ordering::SeqCst);
-            (s.mode, s.files.clone(), s.keep_boot, s.boot_source)
+            let revision = self.choices.load(Ordering::SeqCst);
+            self.planned.store(revision, Ordering::SeqCst);
+            (s.mode, s.files.clone(), s.keep_boot, s.boot_source, revision)
         };
         let guard = self.unit.lock().unwrap();
         let Some(unit) = guard.as_ref() else { return };
@@ -577,7 +581,7 @@ impl Controller {
             c.with(|s| {
                 s.marks.clear();
                 s.plan = Some(PlanView { kind: PlanKind::Need, title: what.into(), count: 0, ranges: String::new(),
-                                         short: String::new(), notes: vec![], warnings: vec![], ready: false });
+                                         short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false });
             });
         };
         let read = |k: &str| -> Option<Result<Vec<u8>, Error>> {
@@ -592,7 +596,7 @@ impl Controller {
                     s.plan = Some(PlanView { kind: PlanKind::Backup, title: "Save a full backup".into(), count: 0,
                         ranges: "0x00000-0xFFFFF".into(), short: String::new(),
                         notes: vec![format!("Reads all 256 sectors (1 MiB) into {dir}; writes nothing to the unit.")],
-                        warnings: vec![], ready: true });
+                        warnings: vec![], ready: true, revision, needs_chip_ack: false });
                 });
                 return;
             }
@@ -633,7 +637,8 @@ impl Controller {
                     _ => "–".into(),
                 };
                 let view = PlanView { kind: PlanKind::Write, title: plan.title.clone(), count: plan.sectors.len(),
-                    ranges, short, notes: plan.notes.clone(), warnings: plan.warnings.clone(), ready: !plan.sectors.is_empty() };
+                    ranges, short, notes: plan.notes.clone(), warnings: plan.warnings.clone(), ready: !plan.sectors.is_empty(),
+                    revision, needs_chip_ack: plan.needs_chip_ack() };
                 let marks = plan.sectors.iter().map(|a| (a / SECTOR, Mark::Change)).collect();
                 if !plan.sectors.is_empty() {
                     self.log(format!("Plan: {} · {} sectors · {}", plan.title, plan.sectors.len(), view.short));
@@ -651,7 +656,7 @@ impl Controller {
                 self.with(|s| {
                     s.marks.clear();
                     s.plan = Some(PlanView { kind: PlanKind::Refused, title: text.clone(), count: 0, ranges: String::new(),
-                                             short: String::new(), notes: vec![], warnings: vec![], ready: false });
+                                             short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false });
                     s.alert = Some((AlertKind::Refused, text));
                 });
             }
@@ -791,16 +796,17 @@ impl Controller {
     }
 
     /// Write the reviewed plan.
-    pub fn confirm(&self) {
+    pub fn confirm(&self, revision: u64, allow_unverified_chip: bool) {
         // not a plan made before the latest choice: that one is planned first,
         // for the user to review
         // (Checked as the write is admitted: choices change with the same lock
         // held, so none slips in between, and once it runs nothing is planned.)
         let (mut stale, mut picking) = (false, false);
-        let fresh = |_: &Shared| {
+        let fresh = |s: &Shared| {
             // a file dialog still open may change the choice: it is closed first
             picking = self.picking.load(Ordering::SeqCst) != 0;
-            stale = self.choices.load(Ordering::SeqCst) != self.planned.load(Ordering::SeqCst);
+            stale = self.choices.load(Ordering::SeqCst) != revision || self.planned.load(Ordering::SeqCst) != revision
+                || !s.plan.as_ref().is_some_and(|plan| plan.ready && plan.revision == revision);
             !picking && !stale
         };
         self.work_if("writing", fresh, move |c| {
@@ -858,7 +864,7 @@ impl Controller {
             let result = {
                 let mut g = c.unit.lock().unwrap();
                 let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
-                let r = u.apply(&plan, &mut event, &mut |m| log_lines.push(m));
+                let r = u.apply(&plan, allow_unverified_chip, &mut event, &mut |m| log_lines.push(m));
                 have_backup = u.backup_path.is_some();
                 let saved = u.backup_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
                 let view = device_view(u);

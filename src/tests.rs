@@ -102,7 +102,7 @@ fn session_with(f: FakeFlash) -> Session<FakeFlash> {
 }
 
 fn apply(s: &mut Session<FakeFlash>, p: &Plan) -> Result<(), Error> {
-    s.apply(p, &mut |_| {}, &mut |_| {})
+    s.apply(p, true, &mut |_| {}, &mut |_| {})
 }
 
 #[test]
@@ -230,6 +230,53 @@ fn fm1_session(flash: Vec<u8>, name: &str) -> Session<FakeFlash> {
     let mut f = own(flash, name);
     f.id = FM1.flash_id;
     session_with(f)
+}
+
+#[test]
+fn firmware_inspector_keeps_app_and_update_loader_evidence_separate() {
+    use crate::firmware_compat::Inspection;
+
+    let flash = image_016(b"FM-1_016\0\x14\x60\x85\x00");
+    let mut pkg = Package::parse(&package("FM-1_016", &flash)).unwrap();
+    pkg.files.insert("ota.bin".into(), (0, 0, FM1.other_flash[0].to_be_bytes().to_vec()));
+    let inspection = Inspection::read(&pkg, CHIP_KEY);
+    assert_eq!(inspection.evidence(), ["app.bin: original ID only (0x856014)",
+        "ota.bin (as packaged): newer ID only (0xB36014)"]);
+    assert!(inspection.has_newer_chip_concern(FM1.other_flash[0]));
+
+    pkg.flash[BOOT_AREA + 0x140] ^= 1;
+    assert!(Inspection::read(&pkg, CHIP_KEY).evidence()[0].contains("could not decrypt and verify"));
+}
+
+#[test]
+fn newer_fm1_reports_original_id_and_backs_up_each_install() {
+    let original = image_016(b"FM-1_016");
+    let edited = image_016_vm(b"FM-1_016\0\x14\x60\x85\x00", 0xBB000);
+    let raw = package("FM-1_016", &edited);
+    let mut device = own(original.clone(), "1234567890abcdef");
+    device.id = FM1.other_flash[0];
+    let mut s = session_with(device);
+    let folder = s.backup_dir.clone();
+    s.backup_dir = folder.join("backups");
+    let plan = s.plan_firmware(&raw).unwrap();
+    assert!(plan.notes.iter().any(|note| note == "app.bin: original ID only (0x856014)"));
+    assert!(plan.notes.iter().any(|note| note.contains("may lose saves")));
+    assert!(plan.needs_chip_ack());
+    assert!(matches!(s.apply(&plan, false, &mut |_| {}, &mut |_| {}), Err(Error::Refused(_))));
+    assert_eq!(s.dev.mem, original);
+    assert!(s.backup_path.is_none());
+    apply(&mut s, &plan).unwrap();
+    let first = s.backup_path.clone().unwrap();
+    assert_eq!(std::fs::read(&first).unwrap(), original);
+    let before_second = s.dev.mem.clone();
+
+    let plan = s.plan_firmware(&package("FM-1_016", &original)).unwrap();
+    apply(&mut s, &plan).unwrap();
+    let second = s.backup_path.as_ref().unwrap();
+    assert_ne!(&first, second);
+    assert_eq!(std::fs::read(second).unwrap(), before_second);
+    assert_eq!(std::fs::read(&first).unwrap(), original);
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]

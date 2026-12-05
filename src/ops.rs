@@ -10,11 +10,11 @@
 use crate::boards::{Analysis, BOARDS, Board, BootKind, CHIP_KEY, FLASH_SIZE, flash_tested, flash_text};
 use crate::formats::{
     AppStatus, BOOT_AREA, Package, SECTOR, app_files_status, crc32, app_table, bankcb_check, bootloader_identity,
-    build_boot_area, build_short_boot_area, check_boot_area, config_cut_short, config_sys_clk, reads_config, stored_bootloader,
+    build_boot_area, build_short_boot_area, check_boot_area, config_cut_short, config_sys_clk, reads_config, sha256_hex, stored_bootloader,
 };
+use crate::firmware_compat::Inspection;
 use crate::jl::{Flash, Show};
 use crate::scsi::ScsiError;
-use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -80,6 +80,7 @@ pub struct Plan {
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
     pub sectors: Vec<usize>,
+    chip_preflight: bool,
 }
 
 impl Plan {
@@ -98,7 +99,11 @@ impl Plan {
                 sectors.push(a);
             }
         }
-        Ok(Plan { title, target, allowed, notes, warnings, sectors })
+        Ok(Plan { title, target, allowed, notes, warnings, sectors, chip_preflight: false })
+    }
+
+    pub fn needs_chip_ack(&self) -> bool {
+        self.chip_preflight && !self.sectors.is_empty()
     }
 
     pub fn runs(&self) -> Vec<(usize, usize)> {
@@ -275,7 +280,7 @@ impl<F: Flash> Session<F> {
         for (k, v) in self.info() {
             json += &format!("  \"{k}\": \"{}\",\n", v.replace('\\', "\\\\").replace('"', "\\\""));
         }
-        let sha: String = Sha256::digest(&self.flash).iter().map(|b| format!("{b:02x}")).collect();
+        let sha = sha256_hex(&self.flash);
         json += &format!("  \"sha256\": \"{sha}\",\n");
         json += &format!("  \"saved\": \"{stamp}\",\n  \"tool\": \"m-flasher {}\"\n}}\n", env!("CARGO_PKG_VERSION"));
         let json_path = path.with_extension("json");
@@ -400,7 +405,19 @@ impl<F: Flash> Session<F> {
         target[start..end].copy_from_slice(&pkg.flash[start..end]);
         let allowed = vec![(start, end)];
         notes.push(format!("Installs {} ({}).", pkg.identity, ranges_text(&allowed)));
-        Plan::new(format!("Install firmware {}", pkg.identity), &self.flash, target, allowed, notes, warnings)
+        let mut plan = Plan::new(format!("Install firmware {}", pkg.identity), &self.flash, target, allowed, notes, warnings)?;
+        if board.key == "fm1" {
+            let flash_id = self.dev.flash_id();
+            let inspection = Inspection::read(&pkg, key);
+            plan.notes.push(format!("Connected flash: {}. Firmware package scan:", flash_text(flash_id)));
+            plan.notes.extend(inspection.evidence());
+            if inspection.has_newer_chip_concern(flash_id) {
+                plan.notes.push("Only the original chip ID was found in app.bin. This firmware may lose saves or reject updates on your newer chip.".into());
+            }
+            plan.notes.push(crate::firmware_compat::LIMITATION.into());
+            plan.chip_preflight = true;
+        }
+        Ok(plan)
     }
 
     /// Our bundled bootloader (`boot` None), a given uboot.boot, or the stock one
@@ -485,14 +502,34 @@ impl<F: Flash> Session<F> {
         Plan::new(title, &self.flash, target, vec![(0, BOOT_AREA)], vec![note.into()], warnings)
     }
 
-    pub fn apply(&mut self, plan: &Plan, event: &mut dyn FnMut(Event), log: &mut dyn FnMut(String)) -> Result<(), Error> {
+    pub fn apply(&mut self, plan: &Plan, allow_unverified_chip: bool, event: &mut dyn FnMut(Event),
+                 log: &mut dyn FnMut(String)) -> Result<(), Error> {
         if plan.sectors.is_empty() {
             log("Nothing to write".into());
             return Ok(());
         }
+        if plan.needs_chip_ack() && !allow_unverified_chip {
+            return refuse("chip support is unverified and requires explicit acknowledgement");
+        }
+        if plan.chip_preflight {
+            let unchanged = match self.dev.crc32(0, FLASH_SIZE)? {
+                Some(actual) => actual == crc32(&self.flash),
+                None => self.dev.read(0, FLASH_SIZE, &mut |_| {})? == self.flash,
+            };
+            if !unchanged {
+                return refuse("flash changed since it was read. Reconnect the unit and review a fresh plan before writing.");
+            }
+            if !self.backup_path.as_ref().is_some_and(|path| verified_backup(path, &self.flash)) {
+                self.backup_path = None;
+            }
+        }
         if self.backup_path.is_none() {
             event(Event::Backup);
             let p = self.save_backup(None)?;
+            if plan.chip_preflight && !verified_backup(&p, &self.flash) {
+                self.backup_path = None;
+                return refuse(format!("could not verify the pre-install backup at {}", p.display()));
+            }
             log(format!("Backup saved: {}", p.display()));
         }
         let what = if plan.title.starts_with("Install firmware") { " INSTALL FIRMWARE" }
@@ -612,7 +649,7 @@ pub fn check_backup_file(backup: &Path, data: &[u8]) -> Result<(), Error> {
         return refuse(format!("the SHA-256 in {} is not readable, so the backup can't be checked against it. If you \
                                trust the backup, remove that .json file.", json_path.display()));
     };
-    let sha: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+    let sha = sha256_hex(data);
     if !sha.eq_ignore_ascii_case(saved) {
         return refuse(format!(
             "{} is not the file that was saved: its SHA-256 differs from the one in {}. The backup is damaged or was \
@@ -620,6 +657,13 @@ pub fn check_backup_file(backup: &Path, data: &[u8]) -> Result<(), Error> {
             backup.display(), json_path.display()));
     }
     Ok(())
+}
+
+fn verified_backup(path: &Path, flash: &[u8]) -> bool {
+    let Ok(backup) = std::fs::read(path) else { return false };
+    let Ok(json) = std::fs::read_to_string(path.with_extension("json")) else { return false };
+    let digest = sha256_hex(&backup);
+    backup == flash && json_text(&json, "sha256").is_some_and(|saved| saved.eq_ignore_ascii_case(&digest))
 }
 
 /// The unit ID saved in a backup's .json, if any.

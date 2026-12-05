@@ -52,6 +52,11 @@ pub fn crc16(data: &[u8]) -> u16 {
     crc16_update(0, data)
 }
 
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(data).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// CRC32 (IEEE, as zlib), the check our loader computes on the chip.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
@@ -460,7 +465,6 @@ const FWSC_KEEP: usize = 0x2F;
 /// the package was made for.
 pub struct Package {
     pub identity: String,
-    #[allow(dead_code)] // the other files (ota.bin, USR, ...): not used yet
     pub files: BTreeMap<String, (u16, u16, Vec<u8>)>,
     pub flash: Vec<u8>,
 }

@@ -138,6 +138,23 @@ Firmware written before the new chip came may not work fully on it: some keep
 settings only until the unit is switched off. Before installing a custom firmware
 on a new FM-1, check that it supports the new chip.
 
+In this fork, the desktop install preview scans the selected `.fwsc` offline.
+It decrypts and checks `app.bin` and reports which chip IDs it finds as 32-bit
+constants. If the package contains `ota.bin`, it scans that file separately as
+packaged. From the source checkout, you can inspect a file without a device:
+
+```sh
+./scripts/inspect-firmware.sh /path/to/firmware.fwsc
+```
+
+The scan reports evidence, since the same ID could occur in an unused table
+or an active comparison could be encoded without a literal ID. When the app
+contains the original ID alone, the review flags it on a newer FM-1. Chip support
+requires a separate acknowledgement in the window or `--allow-unverified-chip`
+on the command line. Each FM-1 firmware write needs a verified backup of the
+current flash. Use **Restore a backup** in ROM download mode to select that image
+if you need to recover.
+
 **`BAD CONFIG` on the unit's screen:** m-bootloader before 1.3 rejects the boot
 configuration of FM-1 016, which M-UPGRADE writes when it installs 016, and stops
 at its menu on every start. **Boot app** in the menu still starts the firmware.

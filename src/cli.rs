@@ -3,6 +3,7 @@
 //! ```text
 //! m-flasher find | download-mode | restart | info | backup [DIR] | restore BACKUP.bin [--keep-bootloader]
 //!           firmware PACKAGE.fwsc
+//!           inspect-firmware PACKAGE.fwsc
 //!           bootloader [--stock PACKAGE.fwsc | --file UBOOT.boot]
 //!           run-ram IMAGE --addr ADDR [--call OPCODE]... [--read ADDR:LEN -o OUT]
 //! options:  --device PATH  --board fm1|smk37  --backup-dir DIR  --yes
@@ -17,9 +18,11 @@ use std::path::PathBuf;
 
 const USAGE: &str = "usage: m-flasher [find | download-mode [--port NAME] | restart | info | backup [DIR] | restore BACKUP.bin [--keep-bootloader] |
                  firmware PACKAGE.fwsc |
+                 inspect-firmware PACKAGE.fwsc |
                  bootloader [--stock PACKAGE.fwsc | --file UBOOT.boot] |
                  run-ram IMAGE --addr ADDR [--call OPCODE]... [--read ADDR:LEN -o OUT]]
        options: --device PATH  --board fm1|smk37  --backup-dir DIR  --yes
+                --allow-unverified-chip (firmware: acknowledge unknown chip support)
                 --port NAME (download-mode: the unit's MIDI port, when its name isn't recognised)
                 --restart (restore, firmware, bootloader: start the unit when written)
        without arguments: the window (`m-flasher run-ram --help`: the run-ram command)";
@@ -289,6 +292,7 @@ fn main(args: Vec<String>) -> Result<(), Error> {
     let (mut pos, mut device, mut board, mut backup_dir, mut yes) = (vec![], None, None, default_backup_dir(), false);
     let (mut stock, mut file, mut then_restart) = (None, None, false);
     let mut keep_boot = false;
+    let mut allow_unverified_chip = false;
     let mut port: Option<String> = None;
     let (mut ram_addr, mut calls, mut read_spec, mut output) = (None, vec![], None, None);
     let mut it = args.into_iter();
@@ -306,6 +310,7 @@ fn main(args: Vec<String>) -> Result<(), Error> {
             "--read" => read_spec = Some(val("--read")?),
             "-o" | "--output" => output = Some(val("-o")?),
             "--yes" => yes = true,
+            "--allow-unverified-chip" => allow_unverified_chip = true,
             "--with-bootloader" => {
                 return Err(Error::Refused("--with-bootloader was removed: installing firmware keeps the unit's \
                                            bootloader. To put back a package's stock bootloader, use \
@@ -332,6 +337,9 @@ fn main(args: Vec<String>) -> Result<(), Error> {
         }
     }
     let cmd = pos.first().cloned().unwrap_or_default();
+    if allow_unverified_chip && cmd != "firmware" {
+        return Err(Error::Refused("--allow-unverified-chip is for firmware installs".into()));
+    }
     // before any command runs, find and download-mode too
     if then_restart && !matches!(cmd.as_str(), "restore" | "firmware" | "bootloader") {
         return Err(Error::Refused(format!("--restart is for restore, firmware and bootloader\n{USAGE}")));
@@ -341,6 +349,22 @@ fn main(args: Vec<String>) -> Result<(), Error> {
     }
     if port.is_some() && cmd != "download-mode" {
         return Err(Error::Refused(format!("--port is for download-mode\n{USAGE}")));
+    }
+    if cmd == "inspect-firmware" {
+        let [_, path] = pos.as_slice() else {
+            return Err(Error::Refused("usage: m-flasher inspect-firmware PACKAGE.fwsc".into()));
+        };
+        let package = crate::formats::Package::parse(&read(path)?).map_err(|e| Error::Refused(e.0))?;
+        if !crate::boards::FM1.models.contains(&package.model()) {
+            return Err(Error::Refused(format!("{} is outside the FM-1 firmware family", package.identity)));
+        }
+        let inspection = crate::firmware_compat::Inspection::read(&package, crate::boards::CHIP_KEY);
+        println!("Firmware: {}", package.identity);
+        for line in inspection.evidence() {
+            println!("{line}");
+        }
+        println!("{}", crate::firmware_compat::LIMITATION);
+        return Ok(());
     }
     if cmd == "find" {
         for (p, d) in find_devices() {
@@ -427,7 +451,7 @@ fn main(args: Vec<String>) -> Result<(), Error> {
             _ => s.plan_bootloader(None, None)?,
         },
     };
-    if confirm_and_apply(&mut s, &plan, yes)? && then_restart {
+    if confirm_and_apply(&mut s, &plan, yes, allow_unverified_chip)? && then_restart {
         drop(s);
         return restart(&path);
     }
@@ -435,13 +459,17 @@ fn main(args: Vec<String>) -> Result<(), Error> {
 }
 
 /// False when the user declined: the unit is not to be restarted.
-fn confirm_and_apply<F: crate::jl::Flash>(s: &mut Session<F>, plan: &Plan, yes: bool) -> Result<bool, Error> {
+fn confirm_and_apply<F: crate::jl::Flash>(s: &mut Session<F>, plan: &Plan, yes: bool,
+                                         allow_unverified_chip: bool) -> Result<bool, Error> {
     println!("\n{}", plan.describe());
     for w in &plan.warnings {
         println!("WARNING: {w}");
     }
     if plan.sectors.is_empty() {
         return Ok(true);
+    }
+    if plan.needs_chip_ack() && !allow_unverified_chip {
+        return Err(Error::Refused("chip support is unverified. Check this exact release, then use --allow-unverified-chip to proceed".into()));
     }
     if !yes {
         print!("Type \"yes\" to write: ");
@@ -456,7 +484,7 @@ fn confirm_and_apply<F: crate::jl::Flash>(s: &mut Session<F>, plan: &Plan, yes: 
     // the share of the plan's sectors written, on one line between the log's
     let total = plan.sectors.len();
     let line_open = std::cell::Cell::new(false);
-    let result = s.apply(plan, &mut |e| {
+    let result = s.apply(plan, allow_unverified_chip, &mut |e| {
         if let crate::ops::Event::Write(a) = e {
             let done = plan.sectors.iter().filter(|&&s| s + crate::formats::SECTOR <= a).count();
             eprint!("\r  {:3}%", 100 * done / total);

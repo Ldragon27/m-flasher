@@ -52,7 +52,7 @@ fn region_color(r: Region) -> Color32 {
 #[derive(PartialEq)]
 enum Dialog {
     None,
-    Review,
+    Review { revision: u64, chip_acknowledged: bool },
     About,
     Model,
     /// The MIDI port of a unit whose name isn't recognised.
@@ -151,8 +151,8 @@ impl eframe::App for App {
         if self.review_when_planned && !st.busy {
             // planned (installing m-bootloader, chosen when it was recommended): review it as any write
             if st.mode == Mode::Bootloader && st.phase == Phase::Ready && st.alert.is_none()
-                && st.plan.as_ref().is_some_and(|p| p.ready) && self.dialog == Dialog::None {
-                self.dialog = Dialog::Review;
+                && let Some(plan) = st.plan.as_ref().filter(|p| p.ready) && self.dialog == Dialog::None {
+                self.dialog = Dialog::Review { revision: plan.revision, chip_acknowledged: false };
             }
             self.review_when_planned = false;
         }
@@ -494,8 +494,8 @@ impl eframe::App for App {
         if pc && active && ready {
             if st.mode == Mode::Backup {
                 self.ctl.save_backup();
-            } else {
-                self.dialog = Dialog::Review;
+            } else if let Some(plan) = &st.plan {
+                self.dialog = Dialog::Review { revision: plan.revision, chip_acknowledged: false };
             }
         } else if pc && !modal {
             self.nudged = now;
@@ -709,8 +709,8 @@ impl App {
         } else {
             match self.dialog {
                 Dialog::None => return,
-                Dialog::Review => {
-                    let Some(plan) = st.plan.as_ref().filter(|p| p.ready && st.phase == Phase::Ready) else {
+                Dialog::Review { revision, chip_acknowledged } => {
+                    let Some(plan) = st.plan.as_ref().filter(|p| p.ready && p.revision == revision && st.phase == Phase::Ready) else {
                         self.dialog = Dialog::None;
                         return;
                     };
@@ -718,11 +718,17 @@ impl App {
                     b.extend(plan.notes.iter().filter(|n| !n.starts_with("Installs ")).map(|n| (n.clone(), INK)));
                     b.extend(plan.warnings.iter().map(|w| (format!("⚠ {w}"), WARN)));
                     b.push((match &st.backup_saved {
+                        _ if st.mode == Mode::Firmware => "A full backup is checked or saved before writing. Every write is verified.".into(),
                         Some(n) => format!("Backup of this session: {n}; everything written is read back and verified."),
                         None => "A full backup of the unit is saved first; everything written is read back and verified.".into(),
                     }, MINT));
                     b.push(("Do not unplug or switch off the unit while it writes.".into(), BAD));
-                    ("REVIEW", b, vec![("CANCEL", 0), ("WRITE", 2)])
+                    if plan.needs_chip_ack && !chip_acknowledged {
+                        b.push(("Check the maker's chip support. Continue only if you accept the risk of lost saves or failed updates.".into(), WARN));
+                        ("CHIP SUPPORT UNVERIFIED", b, vec![("CANCEL", 0), ("CONTINUE TO REVIEW", 10)])
+                    } else {
+                        ("REVIEW", b, vec![("CANCEL", 0), ("WRITE", 2)])
+                    }
                 }
                 Dialog::About => ("ABOUT", vec![
                     (format!("M-Flasher {}: back up, restore and reinstall the firmware of the M-VAVE FM-1 and SMK-37 \
@@ -773,7 +779,7 @@ impl App {
         // wrapped to the dialog's text width, measured in the font itself
         let fits = |l: &str| p.measure(l, "tech", 16.5, 0.2) <= 690.0;
         let wrapped: Vec<(String, Color32)> = body.into_iter().flat_map(|(t, c)| wrap(&t, &fits).into_iter().map(move |l| (l, c))).collect();
-        let review = self.dialog == Dialog::Review && st.alert.is_none();
+        let review = matches!(self.dialog, Dialog::Review { .. }) && st.alert.is_none();
         let h = 150.0 + wrapped.len() as f32 * 27.0 + if review { 66.0 } else { 0.0 }
             + if choices.is_empty() { 0.0 } else { 12.0 + choices.len() as f32 * 30.0 };
         let top = (H - h) / 2.0;
@@ -828,9 +834,15 @@ impl App {
                 } else if matches!(code, 7 | 8) {
                     // a link: the dialog stays
                     ctl.open_link(if *code == 7 { SPONSORS } else { KO_FI });
+                } else if *code == 10 {
+                    if let Dialog::Review { chip_acknowledged, .. } = &mut self.dialog {
+                        *chip_acknowledged = true;
+                    }
                 } else {
                     match code {
-                        2 => ctl.confirm(),
+                        2 => if let Dialog::Review { revision, chip_acknowledged } = self.dialog {
+                            ctl.confirm(revision, chip_acknowledged);
+                        },
                         3 => ctl.set_model("fm1"),
                         4 => ctl.set_model("smk37"),
                         5 => self.review_when_planned = ctl.answer_boot_suggestion(true),
