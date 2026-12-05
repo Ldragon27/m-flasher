@@ -18,6 +18,8 @@ use crate::scsi::ScsiError;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+mod recovery;
+
 #[derive(Debug, Clone)]
 pub enum Error {
     /// An operation the tool will not do, with the reason.
@@ -81,6 +83,8 @@ pub struct Plan {
     pub warnings: Vec<String>,
     pub sectors: Vec<usize>,
     chip_preflight: bool,
+    source_sha256: String,
+    recovery_backup: Option<PathBuf>,
 }
 
 impl Plan {
@@ -99,7 +103,12 @@ impl Plan {
                 sectors.push(a);
             }
         }
-        Ok(Plan { title, target, allowed, notes, warnings, sectors, chip_preflight: false })
+        Ok(Plan { title, target, allowed, notes, warnings, sectors, chip_preflight: false,
+                  source_sha256: sha256_hex(current), recovery_backup: None })
+    }
+
+    pub fn recovery_backup(&self) -> Option<&Path> {
+        self.recovery_backup.as_deref()
     }
 
     pub fn needs_chip_ack(&self) -> bool {
@@ -415,9 +424,19 @@ impl<F: Flash> Session<F> {
                 plan.notes.push("Only the original chip ID was found in app.bin. This firmware may lose saves or reject updates on your newer chip.".into());
             }
             plan.notes.push(crate::firmware_compat::LIMITATION.into());
+            if recovery::Journal::for_unit(self).is_none() {
+                plan.notes.push("This loader did not provide a usable flash UID. Keep the backup for manual restore.".into());
+            }
             plan.chip_preflight = true;
         }
         Ok(plan)
+    }
+
+    pub fn plan_recovery(&self) -> Result<Option<Plan>, Error> {
+        match recovery::Journal::for_unit(self) {
+            Some(journal) => journal.plan(&self.flash),
+            None => Ok(None),
+        }
     }
 
     /// Our bundled bootloader (`boot` None), a given uboot.boot, or the stock one
@@ -511,7 +530,17 @@ impl<F: Flash> Session<F> {
         if plan.needs_chip_ack() && !allow_unverified_chip {
             return refuse("chip support is unverified and requires explicit acknowledgement");
         }
-        if plan.chip_preflight {
+        let restoring = plan.recovery_backup();
+        let journal = if plan.chip_preflight || restoring.is_some() {
+            recovery::Journal::for_unit(self)
+        } else {
+            None
+        };
+        let _lock = journal.as_ref().map(|j| j.lock()).transpose()?;
+        if plan.chip_preflight || restoring.is_some() {
+            if sha256_hex(&self.flash) != plan.source_sha256 {
+                return refuse("flash changed since this plan was made. Review a fresh plan before writing.");
+            }
             let unchanged = match self.dev.crc32(0, FLASH_SIZE)? {
                 Some(actual) => actual == crc32(&self.flash),
                 None => self.dev.read(0, FLASH_SIZE, &mut |_| {})? == self.flash,
@@ -519,11 +548,33 @@ impl<F: Flash> Session<F> {
             if !unchanged {
                 return refuse("flash changed since it was read. Reconnect the unit and review a fresh plan before writing.");
             }
-            if !self.backup_path.as_ref().is_some_and(|path| verified_backup(path, &self.flash)) {
+        }
+        if let Some(backup) = restoring {
+            let fresh = self.plan_recovery()?.filter(|p| p.recovery_backup() == Some(backup)
+                && p.target == plan.target && p.sectors == plan.sectors);
+            if fresh.is_none() {
+                return refuse("the interrupted-install recovery plan changed. Reconnect and review it again.");
+            }
+            log(format!("Using verified recovery backup: {}", backup.display()));
+        } else if plan.chip_preflight {
+            if let Some(journal) = &journal
+                && let Some(pending) = journal.load()?
+            {
+                if !pending.is_settled(&self.flash) {
+                    return refuse("an interrupted FM-1 install is pending. Reconnect in download mode and review the recovery plan.");
+                }
+                journal.clear()?;
+            }
+            if !self.backup_path.as_ref().is_some_and(|path| {
+                path.parent() == Some(self.backup_dir.as_path()) && verified_backup(path, &self.flash)
+                    && (journal.is_none() || backup_unit_id(path).is_some_and(|id| {
+                        self.unit_id.as_ref().is_some_and(|unit| unit.eq_ignore_ascii_case(&id))
+                    }))
+            }) {
                 self.backup_path = None;
             }
         }
-        if self.backup_path.is_none() {
+        if restoring.is_none() && self.backup_path.is_none() {
             event(Event::Backup);
             let p = self.save_backup(None)?;
             if plan.chip_preflight && !verified_backup(&p, &self.flash) {
@@ -531,6 +582,15 @@ impl<F: Flash> Session<F> {
                 return refuse(format!("could not verify the pre-install backup at {}", p.display()));
             }
             log(format!("Backup saved: {}", p.display()));
+        }
+        if plan.chip_preflight {
+            if let Some(journal) = &journal {
+                let backup = self.backup_path.as_ref().unwrap();
+                journal.begin(backup, &self.flash, plan)?;
+                log("Saved the recovery record for this FM-1.".into());
+            } else {
+                log("Flash UID unavailable. The verified backup is available for manual restore.".into());
+            }
         }
         let what = if plan.title.starts_with("Install firmware") { " INSTALL FIRMWARE" }
             else if plan.title.starts_with("Restore") { " RESTORE BACKUP" } else { " BOOTLOADER" };
@@ -569,9 +629,10 @@ impl<F: Flash> Session<F> {
                 let got = self.dev.read(a, b - a, &mut |_| {})?;
                 if attempt == 2 {
                     self.flash[a..b].copy_from_slice(&got);
-                    return refuse(format!("0x{a:05X}-0x{:05X} does not read back as written. Do not switch the unit off: \
-                                           try again, with another cable or port. Your backup: {}",
-                                          b - 1, self.backup_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
+                    let backup = restoring.or(self.backup_path.as_deref());
+                    return refuse(format!("0x{a:05X}-0x{:05X} does not read back as written. Reconnect in download mode \
+                                           and review a fresh plan. Your backup: {}",
+                                          b - 1, backup.map(|p| p.display().to_string()).unwrap_or_default()));
                 }
                 attempt += 1;
             }
@@ -579,6 +640,11 @@ impl<F: Flash> Session<F> {
             done += (b - a) / SECTOR;
         }
         self.analysis = Analysis::new(&self.flash, Some(self.dev.flash_id()), self.dev.chip_key());
+        if let Some(journal) = &journal
+            && let Err(e) = journal.clear()
+        {
+            log(format!("Write verified. The recovery record could not be cleared: {e}"));
+        }
         if self.display {
             self.dev.show(Show::Bar(100, MINT));
         }

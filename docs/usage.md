@@ -152,8 +152,21 @@ or an active comparison could be encoded without a literal ID. When the app
 contains the original ID alone, the review flags it on a newer FM-1. Chip support
 requires a separate acknowledgement in the window or `--allow-unverified-chip`
 on the command line. Each FM-1 firmware write needs a verified backup of the
-current flash. Use **Restore a backup** in ROM download mode to select that image
-if you need to recover.
+current flash.
+
+### Recover an interrupted FM-1 install
+
+Reconnect the same FM-1 in ROM download mode. If M-Flasher finds a partial
+install and verifies the saved backup for that chip and unit, it preselects
+the backup on the **Restore a backup** screen. Choose **Review & Restore**
+to see the affected sectors and confirm. From the command line, use
+`m-flasher recover`. If you installed with `--backup-dir`, use the same
+folder for recovery.
+
+Automatic selection requires a readable flash UID, the recovery record,
+and both backup files. If the install finished writing but the firmware
+fails to boot, enter ROM download mode and select your pre-install backup
+manually. Use **Restore a backup** for manually selected backups.
 
 **`BAD CONFIG` on the unit's screen:** m-bootloader before 1.3 rejects the boot
 configuration of FM-1 016, which M-UPGRADE writes when it installs 016, and stops
@@ -191,6 +204,7 @@ m-flasher restart              # leave download mode: the unit resets and starts
 m-flasher info                 # what is on the unit
 m-flasher backup [DIR]
 m-flasher restore BACKUP.bin
+m-flasher recover              # propose the verified backup for an interrupted FM-1 install
 m-flasher firmware PACKAGE.fwsc
 m-flasher bootloader [--stock PACKAGE.fwsc | --file UBOOT.boot]
 m-flasher run-ram IMAGE --addr 0x01C28000 [--call FC60]... [--read ADDR:LEN -o OUT]
@@ -198,7 +212,7 @@ m-flasher run-ram IMAGE --addr 0x01C28000 [--call FC60]... [--read ADDR:LEN -o O
 
 Options: `--device PATH` (with more than one unit), `--board fm1|smk37` (when
 the model is uncertain), `--backup-dir DIR`, `--yes`, `--keep-bootloader`
-(restore: not the boot area), and `--restart` (restore, firmware and bootloader:
+(restore: keeps the boot area), and `--restart` (restore, recover, firmware and bootloader:
 start the unit once written). Changes are shown first
 and need a typed `yes`, or `--yes`.
 

@@ -2,6 +2,12 @@
 
 M-Flasher is part of the wider M-VAVE project. It backs up and restores flash, installs `.fwsc` firmware, and replaces bootloaders on the FM-1, Fame MiniFM, and SMK-37 Pro / Elite. This reference was checked against `41a9767` (Cargo version `0.12.1`). Use the current source for behavior that has changed since that revision.
 
+## Automation by default
+
+- When planning work, prioritize automation. Define observable pass/fail criteria and identify the existing test, script, or CI job that can exercise them. Record any checks that need physical hardware or human input.
+- When writing code, favor repeatable commands and deterministic fixtures. Reuse the existing harness and run the relevant checks before calling the work complete. If a check depends on unavailable hardware or tools, record what ran and what remains unverified.
+- For firmware compatibility, prefer tests that execute the save and update paths and assert their results. Use source-level tests or emulated flash where practical, and keep physical-device verification explicit. Use literal-ID scans as supporting evidence.
+
 ## Fork and primary platform
 
 This checkout is Lorenzo Mondragon's open-source fork. `origin` is `Ldragon27/m-flasher`, and `upstream` is `jvitkauskas/m-flasher`. Lorenzo primarily uses the native app on an Apple Silicon Mac (`aarch64-apple-darwin`). Start local desktop verification on macOS and check the shared code paths when changes also affect other platforms.

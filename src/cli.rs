@@ -3,11 +3,12 @@
 //! ```text
 //! m-flasher find | download-mode | restart | info | backup [DIR] | restore BACKUP.bin [--keep-bootloader]
 //!           firmware PACKAGE.fwsc
+//!           recover
 //!           inspect-firmware PACKAGE.fwsc
 //!           bootloader [--stock PACKAGE.fwsc | --file UBOOT.boot]
 //!           run-ram IMAGE --addr ADDR [--call OPCODE]... [--read ADDR:LEN -o OUT]
 //! options:  --device PATH  --board fm1|smk37  --backup-dir DIR  --yes
-//!           --restart (restore, firmware, bootloader: start the unit afterwards)
+//!           --restart (restore, recover, firmware, bootloader: start the unit afterwards)
 //! ```
 
 use crate::jl::Connection;
@@ -18,13 +19,14 @@ use std::path::PathBuf;
 
 const USAGE: &str = "usage: m-flasher [find | download-mode [--port NAME] | restart | info | backup [DIR] | restore BACKUP.bin [--keep-bootloader] |
                  firmware PACKAGE.fwsc |
+                 recover |
                  inspect-firmware PACKAGE.fwsc |
                  bootloader [--stock PACKAGE.fwsc | --file UBOOT.boot] |
                  run-ram IMAGE --addr ADDR [--call OPCODE]... [--read ADDR:LEN -o OUT]]
        options: --device PATH  --board fm1|smk37  --backup-dir DIR  --yes
                 --allow-unverified-chip (firmware: acknowledge unknown chip support)
                 --port NAME (download-mode: the unit's MIDI port, when its name isn't recognised)
-                --restart (restore, firmware, bootloader: start the unit when written)
+                --restart (restore, recover, firmware, bootloader: start the unit when written)
        without arguments: the window (`m-flasher run-ram --help`: the run-ram command)";
 
 const RUN_RAM_HELP: &str = "usage: m-flasher run-ram IMAGE --addr ADDR [--call OPCODE]... [--read ADDR:LEN -o OUT] [--device PATH]
@@ -341,8 +343,8 @@ fn main(args: Vec<String>) -> Result<(), Error> {
         return Err(Error::Refused("--allow-unverified-chip is for firmware installs".into()));
     }
     // before any command runs, find and download-mode too
-    if then_restart && !matches!(cmd.as_str(), "restore" | "firmware" | "bootloader") {
-        return Err(Error::Refused(format!("--restart is for restore, firmware and bootloader\n{USAGE}")));
+    if then_restart && !matches!(cmd.as_str(), "restore" | "recover" | "firmware" | "bootloader") {
+        return Err(Error::Refused(format!("--restart is for restore, recover, firmware and bootloader\n{USAGE}")));
     }
     if keep_boot && cmd != "restore" {
         return Err(Error::Refused(format!("--keep-bootloader is for restore\n{USAGE}")));
@@ -395,11 +397,14 @@ fn main(args: Vec<String>) -> Result<(), Error> {
         println!("Connecting to {path}");
         return restart(&path);
     }
-    if !matches!(cmd.as_str(), "info" | "backup" | "restore" | "firmware" | "bootloader" | "run-ram") {
+    if !matches!(cmd.as_str(), "info" | "backup" | "restore" | "recover" | "firmware" | "bootloader" | "run-ram") {
         return Err(Error::Refused(USAGE.into()));
     }
     if cmd != "run-ram" && (ram_addr.is_some() || !calls.is_empty() || read_spec.is_some() || output.is_some()) {
         return Err(Error::Refused(format!("--addr, --call, --read and -o are for run-ram\n{USAGE}")));
+    }
+    if cmd == "recover" && pos.len() != 1 {
+        return Err(Error::Refused("usage: m-flasher recover [--backup-dir DIR] [--device PATH] [--yes] [--restart]".into()));
     }
     // checked before the unit is touched
     let ram = if cmd == "run-ram" {
@@ -444,6 +449,13 @@ fn main(args: Vec<String>) -> Result<(), Error> {
             crate::ops::check_backup_file(std::path::Path::new(f), &data)?;
             s.plan_restore(&data, crate::ops::backup_unit_id(std::path::Path::new(f)).as_deref(), keep_boot)?
         }
+        "recover" => match s.plan_recovery()? {
+            Some(plan) => plan,
+            None => {
+                println!("No interrupted FM-1 install to recover for this unit in this backup folder.");
+                return Ok(());
+            }
+        },
         "firmware" => s.plan_firmware(&read(pos.get(1).ok_or_else(|| Error::Refused(USAGE.into()))?)?)?,
         _ => match (stock, file) {
             (Some(p), _) => s.plan_bootloader(None, Some(&read(&p)?))?,

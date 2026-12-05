@@ -37,6 +37,7 @@ pub struct FakeFlash {
     pub id: u32,
     pub fail_writes: usize,
     pub programmed: usize,
+    pub disconnect_on_program: bool,
     /// Behave like our loader: on-chip CRC32 and a unique ID.
     pub own: Option<String>,
     pub reads: usize,
@@ -44,7 +45,8 @@ pub struct FakeFlash {
 
 impl FakeFlash {
     pub fn new(mem: Vec<u8>) -> Self {
-        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, programmed: 0, own: None, reads: 0 }
+        FakeFlash { mem, key: 0x980F, id: 0xEB6014, fail_writes: 0, programmed: 0,
+                    disconnect_on_program: false, own: None, reads: 0 }
     }
 }
 
@@ -75,6 +77,9 @@ impl Flash for FakeFlash {
         Ok(())
     }
     fn program(&mut self, addr: usize, data: &[u8], progress: &mut dyn FnMut(usize)) -> Result<(), ScsiError> {
+        if self.disconnect_on_program {
+            return Err(ScsiError::Failed("simulated USB disconnect after erase".into()));
+        }
         self.programmed += 1;
         let mut d = data.to_vec();
         if self.fail_writes > 0 {
@@ -266,6 +271,7 @@ fn newer_fm1_reports_original_id_and_backs_up_each_install() {
     assert_eq!(s.dev.mem, original);
     assert!(s.backup_path.is_none());
     apply(&mut s, &plan).unwrap();
+    assert!(s.plan_recovery().unwrap().is_none());
     let first = s.backup_path.clone().unwrap();
     assert_eq!(std::fs::read(&first).unwrap(), original);
     let before_second = s.dev.mem.clone();
@@ -277,6 +283,125 @@ fn newer_fm1_reports_original_id_and_backs_up_each_install() {
     assert_eq!(std::fs::read(second).unwrap(), before_second);
     assert_eq!(std::fs::read(&first).unwrap(), original);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+fn interrupted_fm1() -> (FakeFlash, std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+    let original = image_016(b"FM-1_016");
+    let edited = image_016_vm(b"FM-1_016\0more", 0xBB000);
+    let mut device = own(original.clone(), "1234567890abcdef");
+    device.id = FM1.other_flash[0];
+    device.disconnect_on_program = true;
+    let mut s = session_with(device);
+    let plan = s.plan_firmware(&package("FM-1_016", &edited)).unwrap();
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Usb(_))));
+    assert_ne!(s.dev.mem, original);
+    assert_eq!(s.dev.programmed, 0);
+    let backup = s.backup_path.take().unwrap();
+    assert_eq!(std::fs::read(&backup).unwrap(), original);
+    s.dev.disconnect_on_program = false;
+    (s.dev, s.backup_dir, backup, original)
+}
+
+fn reconnect(device: FakeFlash, dir: &std::path::Path) -> Session<FakeFlash> {
+    Session::open(device, dir.to_path_buf(), &mut |_| {}, &mut |_, _| {}).unwrap()
+}
+
+#[test]
+fn interrupted_fm1_restore_survives_disconnect_and_an_interrupted_restore() {
+    let (device, dir, backup, original) = interrupted_fm1();
+    let mut s = reconnect(device, &dir);
+    let plan = s.plan_recovery().unwrap().unwrap();
+    assert_eq!(plan.recovery_backup(), Some(backup.as_path()));
+    assert_eq!(plan.target, original);
+    assert!(!plan.needs_chip_ack());
+    let install = s.plan_firmware(&package("FM-1_016", &original)).unwrap();
+    let mut events = 0;
+    assert!(matches!(s.apply(&install, true, &mut |_| events += 1, &mut |_| {}), Err(Error::Refused(_))));
+    assert_eq!(events, 0);
+    s.dev.disconnect_on_program = true;
+    assert!(matches!(apply(&mut s, &plan), Err(Error::Usb(_))));
+    s.dev.disconnect_on_program = false;
+    let mut s = reconnect(s.dev, &dir);
+    let plan = s.plan_recovery().unwrap().unwrap();
+    s.apply(&plan, false, &mut |_| {}, &mut |_| {}).unwrap();
+    assert_eq!(s.dev.mem, original);
+    assert!(s.plan_recovery().unwrap().is_none());
+    assert!(!dir.join(".fm1-1234567890abcdef.pending").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_rechecks_backup_flash_and_unit_before_erase() {
+    let (mut device, dir, backup, original) = interrupted_fm1();
+    device.own = Some("abcdef1234567890".into());
+    let s = reconnect(device, &dir);
+    assert!(s.plan_recovery().unwrap().is_none());
+    let mut device = s.dev;
+    device.own = Some("1234567890abcdef".into());
+    device.id = FM1.flash_id;
+    let s = reconnect(device, &dir);
+    assert!(s.plan_recovery().is_err());
+    let mut device = s.dev;
+    device.id = FM1.other_flash[0];
+    let mut s = reconnect(device, &dir);
+    let plan = s.plan_recovery().unwrap().unwrap();
+    let partial = s.dev.mem.clone();
+    let mut events = 0;
+    let mut count = |_| events += 1;
+    std::fs::remove_file(&backup).unwrap();
+    assert!(s.apply(&plan, false, &mut count, &mut |_| {}).is_err());
+    std::fs::write(&backup, &partial).unwrap();
+    assert!(s.apply(&plan, false, &mut count, &mut |_| {}).is_err());
+    std::fs::write(&backup, &original).unwrap();
+    let json = backup.with_extension("json");
+    let sidecar = std::fs::read_to_string(&json).unwrap();
+    std::fs::write(&json, sidecar.replace("1234567890abcdef", "abcdef1234567890")).unwrap();
+    assert!(s.apply(&plan, false, &mut count, &mut |_| {}).is_err());
+    std::fs::write(&json, sidecar).unwrap();
+    assert_eq!(s.dev.mem, partial);
+    s.dev.mem[0] ^= 1;
+    assert!(s.apply(&plan, false, &mut count, &mut |_| {}).is_err());
+    assert_eq!(events, 0);
+    let s = reconnect(s.dev, &dir);
+    assert!(s.plan_recovery().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_already_complete_image_leaves_no_recovery_write_and_can_install_again() {
+    let (mut device, dir, _, original) = interrupted_fm1();
+    let edited = image_016_vm(b"FM-1_016\0more", 0xBB000);
+    device.mem.clone_from(&original);
+    let mut s = reconnect(device, &dir);
+    assert!(s.plan_recovery().unwrap().is_none());
+    let plan = s.plan_firmware(&package("FM-1_016", &edited)).unwrap();
+    s.dev.mem.clone_from(&plan.target);
+    let mut s = reconnect(s.dev, &dir);
+    assert!(s.plan_recovery().unwrap().is_none());
+    let plan = s.plan_firmware(&package("FM-1_016", &original)).unwrap();
+    apply(&mut s, &plan).unwrap();
+    assert_eq!(s.dev.mem, original);
+    assert!(!dir.join(".fm1-1234567890abcdef.pending").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn recovery_record_must_be_saved_before_first_erase() {
+    let original = image_016(b"FM-1_016");
+    let mut s = fm1_session(original.clone(), "1234567890abcdef");
+    let edited = image_016_vm(b"FM-1_016\0more", 0xBB000);
+    let plan = s.plan_firmware(&package("FM-1_016", &edited)).unwrap();
+    let temp_record = s.backup_dir.join(".fm1-1234567890abcdef.tmp");
+    std::fs::create_dir_all(&temp_record).unwrap();
+    let mut saw_erase = false;
+    assert!(matches!(s.apply(&plan, true, &mut |e| {
+        saw_erase |= matches!(e, crate::ops::Event::Erase(_));
+    }, &mut |_| {}), Err(Error::Io(_))));
+    assert!(!saw_erase);
+    assert_eq!(s.dev.mem, original);
+    assert_eq!(std::fs::read(s.backup_path.as_ref().unwrap()).unwrap(), original);
+    assert!(s.plan_recovery().unwrap().is_none());
+    std::fs::remove_dir_all(s.backup_dir).unwrap();
 }
 
 #[test]

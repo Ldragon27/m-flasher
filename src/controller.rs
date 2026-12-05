@@ -141,6 +141,7 @@ pub struct Shared {
     pub files: HashMap<&'static str, PathBuf>,
     /// Restore: the unit keeps its own bootloader.
     pub keep_boot: bool,
+    pub recovering: bool,
     pub boot_source: BootSource,
     /// A unit running normally, found on USB MIDI (its name), while none is in
     /// download mode: the soft key can switch it.
@@ -229,6 +230,7 @@ impl Controller {
                 mode: Mode::Firmware,
                 files: HashMap::new(),
                 keep_boot: false,
+                recovering: false,
                 boot_source: BootSource::Open,
                 midi: None,
                 other_midi: vec![],
@@ -471,6 +473,10 @@ impl Controller {
             s.pct = 0.0;
             s.backup_saved = None;
             s.suggest_boot = None;
+            if s.recovering {
+                s.files.remove("restore");
+                s.recovering = false;
+            }
         });
     }
 
@@ -544,11 +550,24 @@ impl Controller {
             c.log("The model is not certain: check it under DEVICE INFO before writing".into());
         }
         let map = sector_map(&unit.flash, unit.dev.chip_key(), unit.board());
-        let suggest = unit.bootloader_suggestion().filter(|_| {
+        let recovery = unit.plan_recovery();
+        let suggest = unit.bootloader_suggestion().filter(|_| matches!(&recovery, Ok(None))).filter(|_| {
             let id = unit.unit_id.clone().unwrap_or_else(|| path.clone());
             let mut asked = c.suggested.lock().unwrap();
             !asked.contains(&id) && { asked.push(id); true }
         });
+        let recovery = match recovery {
+            Ok(Some(plan)) => {
+                c.log("Interrupted FM-1 install detected. Review the verified same-unit backup on the Restore screen.".into());
+                plan.recovery_backup().map(Path::to_path_buf)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                c.log(format!("Could not prepare interrupted-install recovery: {e}"));
+                c.with(|s| s.alert = Some((AlertKind::Error, format!("Could not prepare interrupted-install recovery.\n{e}"))));
+                None
+            }
+        };
         let mut unit = unit;
         unit.show_on_unit();
         *c.unit.lock().unwrap() = Some(unit);
@@ -559,6 +578,12 @@ impl Controller {
             s.stage[0] = Stage::Done;
             s.pct = 0.0;
             s.suggest_boot = suggest;
+            if let Some(backup) = recovery {
+                c.choices.fetch_add(1, Ordering::SeqCst);
+                s.mode = Mode::Restore;
+                s.recovering = true;
+                s.files.insert("restore", backup);
+            }
         });
         c.replan_now();
         Ok(())
@@ -567,12 +592,12 @@ impl Controller {
     // ---- planning ----
 
     fn replan_now(&self) {
-        let (mode, files, keep_boot, src, revision) = {
+        let (mode, files, keep_boot, recovering, src, revision) = {
             let s = self.shared.lock().unwrap();
             // (choices change under this lock)
             let revision = self.choices.load(Ordering::SeqCst);
             self.planned.store(revision, Ordering::SeqCst);
-            (s.mode, s.files.clone(), s.keep_boot, s.boot_source, revision)
+            (s.mode, s.files.clone(), s.keep_boot, s.recovering, s.boot_source, revision)
         };
         let guard = self.unit.lock().unwrap();
         let Some(unit) = guard.as_ref() else { return };
@@ -600,6 +625,10 @@ impl Controller {
                 });
                 return;
             }
+            Mode::Restore if recovering => unit.plan_recovery().and_then(|p| {
+                p.filter(|p| p.recovery_backup() == files.get("restore").map(PathBuf::as_path))
+                    .ok_or_else(|| Error::Refused("the interrupted-install recovery record changed. Reconnect to check again.".into()))
+            }),
             Mode::Restore => match read("restore") {
                 None => return need(self, "Choose a backup file"),
                 Some(d) => {
@@ -754,6 +783,9 @@ impl Controller {
             c.with(|s| {
                 if let Some(p) = picked {
                     c.choices.fetch_add(1, Ordering::SeqCst);
+                    if kind == FileKind::Restore {
+                        s.recovering = false;
+                    }
                     s.files.insert(file_key(kind), p);
                 }
                 c.picking.fetch_sub(1, Ordering::SeqCst);
@@ -768,6 +800,7 @@ impl Controller {
         self.choose(|s| {
             s.files.insert("restore", path);
             s.mode = Mode::Restore;
+            s.recovering = false;
         });
         self.replan();
     }
@@ -820,11 +853,13 @@ impl Controller {
                 s.cur = None;
             });
             let mut run = 0usize;
+            let mut erase_started = false;
             let mut event = |e: Event| {
                 c.with(|s| {
                     match e {
                         Event::Backup => s.stage[1] = Stage::Active,
                         Event::Erase(a) => {
+                            erase_started = true;
                             s.stage[1] = Stage::Done;
                             s.stage[2] = Stage::Active;
                             s.stage[3] = Stage::Idle;
@@ -860,12 +895,10 @@ impl Controller {
                 });
             };
             let mut log_lines = vec![];
-            let have_backup;
             let result = {
                 let mut g = c.unit.lock().unwrap();
                 let u = g.as_mut().ok_or_else(|| Error::Refused("no unit connected".into()))?;
                 let r = u.apply(&plan, allow_unverified_chip, &mut event, &mut |m| log_lines.push(m));
-                have_backup = u.backup_path.is_some();
                 let saved = u.backup_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
                 let view = device_view(u);
                 let map = sector_map(&u.flash, u.dev.chip_key(), u.board());
@@ -880,11 +913,15 @@ impl Controller {
                 c.log(m);
             }
             c.log_retries();
-            if result.is_err() && !have_backup {
-                c.log("Nothing was written: the backup that comes first could not be saved.".into());
-            } else if result.is_err() {
-                c.log("Nothing is lost: the backup is saved. Choose the same operation again to finish it; only what is \
-                       still missing is written.".into());
+            if result.is_err() {
+                if erase_started {
+                    c.log("The write may be partial. Reconnect the unit in download mode so M-Flasher can read its current flash and check for recovery.".into());
+                    if !matches!(&result, Err(Error::Usb(_))) {
+                        c.drop_unit();
+                    }
+                } else {
+                    c.log("The write stopped before any erase.".into());
+                }
             }
             c.refresh_backups();
             result?;
@@ -896,6 +933,10 @@ impl Controller {
                 s.marks = plan.sectors.iter().map(|a| (a / SECTOR, Mark::Verified)).collect();
                 if let Some(p) = s.plan.as_mut() {
                     p.ready = false;
+                }
+                if plan.recovery_backup().is_some() {
+                    s.recovering = false;
+                    s.files.remove("restore");
                 }
                 s.alert = Some((AlertKind::Done, format!("{total} sectors written, read back and verified. Unplug the unit \
                     and switch it off and on to start it, or choose another operation.")));

@@ -410,11 +410,14 @@ impl eframe::App for App {
                     p.text(58.0, y, Align2::LEFT_CENTER, &b.name, "plex", 14.0, col, 0.0);
                     p.text(370.0, y, Align2::LEFT_CENTER, &b.time, "plex", 14.0, DIM, 0.0);
                     p.text_fit(530.0, y, &b.firmware, "plex", 14.0, 330.0, DIM, 0.0);
-                    if c && active {
+                    if c && active && !(st.recovering && sel) {
                         self.ctl.pick_backup(b.path.clone());
                     }
                 }
-                if checkbox(ui, &p, 56.0, 748.0, "Keep this unit's bootloader (don't restore the boot area)", st.keep_boot, active) {
+                if st.recovering {
+                    p.text(56.0, 748.0, Align2::LEFT_CENTER, "Interrupted install detected. Same-unit backup verified.",
+                           "tech", 15.0, MINT, 0.0);
+                } else if checkbox(ui, &p, 56.0, 748.0, "Keep this unit's bootloader (don't restore the boot area)", st.keep_boot, active) {
                     self.ctl.set_keep_boot(!st.keep_boot);
                 }
                 p.text(56.0, 772.0, Align2::LEFT_CENTER, &auto_line, "tech", 13.5, LAV, 2.0);

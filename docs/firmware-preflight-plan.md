@@ -2,6 +2,43 @@
 
 Inspect the contents of a selected `.fwsc` for evidence of support for the connected FM-1's flash chip. The desktop install preview and the read-only `inspect-firmware` command both use the same local Rust inspector. A static scan provides evidence for review. Runtime compatibility still requires device testing or a reviewed firmware implementation.
 
+## Unified M-Flasher workflow
+
+Keep the native M-Flasher UI and make its Rust workflow callable from the CLI for automation. Offer one screen for **Check firmware**, **Install**, and **Recover**, with a shared operation history. Start with the FM-1 on Apple Silicon. Keep USB writes inside the existing native transport and privileged helper. Run the emulator separately with virtual USB and fresh virtual flash. Connect it through a versioned result interface with a timeout and cancel support. Emulator output contributes evidence to the preview and has no path to the real flash writer.
+
+| Evidence shown in the UI | How to obtain it | What to do with it |
+| --- | --- | --- |
+| Package and target validated | Parse the package, validate its model and integrity, and compare it with the chip and device identity observed in ROM mode. Inspect literal chip IDs as a diagnostic. | Block corrupt files and model mismatches. Keep an unknown chip result visible. |
+| Boot and saving verified in emulation | Use a documented firmware-specific input sequence. Compare with an idle control and verify the same changed value after a fresh boot. | Record pass, fail, or inconclusive for the tested path. An unsupported control sequence is inconclusive. |
+| Updater stages or completes | Record normal-updater package requests, staging, loader reconnect, completion, and the replacement boot independently. | Mark staging alone as partial evidence. The current emulator reset cannot validate the loader handoff. |
+| Verified on hardware | Observe the normal updater completing and the intended firmware booting. Where two versions share a USB identity, use distinct version information or firmware readback. | Record the firmware SHA-256, chip and test method. Restrict the claim to the tested device and behavior. |
+
+Store the evidence locally against exact package SHA-256, JEDEC ID, test scenario, and runner version. Invalidate automatic reuse when any changes. Hardware records also identify the unit and bootloader where available. Cache results for reproducibility and easy review. Treat timeouts, absent tooling, and unsupported scenarios as inconclusive.
+
+### What one-click repair can cover
+
+- If the same project publishes a compatible release, offer it first. Verify the artifact and rerun preflight after substitution.
+- If keeping a particular release matters, use a reviewed source patch or a known-artifact delta generated from a tested build. Pin the input and output hashes and the build provenance. Test both chip variants for boot and persistence, then qualify updater and recovery behavior on hardware before treating the repair as fully verified. Preserve the original package. Keep builds isolated and respect each firmware's license.
+- For an arbitrary unsupported binary, report the specific failed or unverified checks and offer a compatible release if found. A blanket ID rewrite could miss independent checks in the app, rescue code, or updater, and a chip-ID comparison alone says nothing about the code that follows it. [Clipper's compatibility fix](https://github.com/isod89/clipper-fm1#new-in-131-the-newer-flash-chip)
+
+### Recoverable writes and interrupted sessions
+
+Before the first erase, durably save and verify a full same-unit backup, and retain the last known working image alongside it. Record the selected artifact, device and chip, backup hash and path, planned regions, and verified write progress in a durable operation record. Keep ordinary installs scoped to the application region. Keep bootloader replacement under its own review and hardware qualification.
+
+Upon reconnect, re-identify the unit and read back the affected sectors. Resume from observed flash contents and the approved target, using a fresh plan. Stop for review if the identity is ambiguous or the contents conflict with the operation. Verify the final bytes, then check for the intended firmware to boot. If it does not, offer the selected recovery target and explain how the app identified it. A timeout alone cannot establish a failed boot on every firmware.
+
+| What the Mac sees | Recovery action |
+| --- | --- |
+| Running firmware with working USB MIDI | Try the documented switch to ROM download mode and wait for the unit to reconnect. |
+| ROM download device | Automatically locate and verify a matching backup. Show the exact restore image and let the user approve the write. Without a backup, offer a reviewed reference recovery image matched to the model and chip, preserving unit-specific areas where the format allows. A reference image cannot recover missing user data. |
+| No device in any supported mode | Guide the user through the model's documented recovery controls and, if needed, the external recovery fixture. Resume when the ROM or fixture is detected. Software requires a communicating interface and functioning flash hardware. [Firmware Hub rescue guide](https://thefirmwarehub.com/tools/rescue/) |
+
+### Delivery order
+
+1. **Recover first.** Build the same-unit backup and restore workflow with durable interrupted-operation detection. Use `FakeFlash` to test a missing or corrupt backup, wrong-device reconnect, disconnect during erase or write, and restoration from a partially written image. Compare the restored image to the saved bytes. Run a verified restore on a backed-up unit before relying on it for experiments.
+2. **Add one-click preflight.** Connect the existing scanner and Clipper autosave regression to the preview. Keep the Clipper 1.3 failure and 1.3.1 success as regression cases for UC25HQ80, and an emulator timeout as an inconclusive case. Build out additional scenarios only as their checks become repeatable.
+3. **Add compatible replacement and one repair recipe.** Start with an explicitly selected, source-available firmware family. Expand coverage only as verified checks and recovery evidence accumulate. Keep device writes and restores behind approval while automating package checks, backup selection, target verification, progress tracking, and recovery preparation.
+
 ## Install flow
 
 1. **Identify the unit.** After it enters ROM download mode, use the JEDEC ID already read by the loader. Display the connected chip (`0x856014` original Puya or `0xB36014` newer UCUN) in the install review. An unfamiliar ID stays unverified.
@@ -32,6 +69,55 @@ Offer **Restore pre-install backup** after a write failure and in the recent bac
 If the device cannot enter download mode through the running firmware, show the existing hardware and bootloader options appropriate to that unit. If the Mac cannot see the ROM device, explain why restore is unavailable and link the [FM-1 recovery guide](https://thefirmwarehub.com/tools/rescue/). Restoration starts only after the device is visible and the backup is validated.
 
 ## Implementation and verification
+
+### Native interrupted-install recovery
+
+Before the first FM-1 firmware erase, the native app records the flash UID,
+JEDEC ID, verified backup filename and SHA-256, target image SHA-256, and
+planned sectors in the active backup folder. Reconnecting in ROM download
+mode selects recovery only for a matching partial install with a verified
+backup. The restore requires approval and only touches sectors the install
+could have changed. The same checks run with `m-flasher recover`. A fresh
+flash read distinguishes an interrupted write from an original or fully
+written image.
+
+The simulated NOR tests cover USB loss after erase, a second interruption
+during restore, missing or changed backups, the wrong unit or chip, and
+changes outside the recorded sectors. The restore test compares all flash
+bytes with the pre-install backup. Recovery on a physical FM-1 and a
+post-install boot check remain to be verified.
+
+### Emulated Clipper regression
+
+Run [`scripts/test-clipper-autosave.py`](../scripts/test-clipper-autosave.py) with the Apple Silicon `fm1-live` binary from [fm1-emu 0.5.1](https://github.com/joakimeriksson/fm1-emu/releases/tag/v0.5.1) and a [Clipper release package](https://github.com/isod89/clipper-fm1/releases):
+
+```sh
+python3 scripts/test-clipper-autosave.py --fm1-live /path/to/fm1-live /path/to/clipper-1.3.1.fwsc
+```
+
+The test uses a fresh virtual flash for each idle control and edited run. It changes two patch controls, allows 24.4 emulated seconds for autosave, and reboots with that flash. It checks that the edit changed the expected autosave sector relative to the idle control and that the displayed values reappear after reboot. The idle control matters because Clipper can write an autosave even with no input. The JSON report covers both chip variants by default, with `--chip uc25hq80` for the newer chip alone.
+
+| Clipper | Original Puya | Newer UCUN |
+| --- | --- | --- |
+| 1.3 | Change restored | Change lost |
+| 1.3.1 | Change restored | Change restored |
+
+This is a regression test for those Clipper releases and their screen layout. It exercises the emulated autosave path. The updater and physical-device behavior require their own verification. The generic [fm1-chiptest](https://github.com/kidbee85-beep/fm1-chiptest) can check packages whose Save button commits directly, but its exit code alone is insufficient for a firmware that opens a menu on Save.
+
+### Emulated updater staging
+
+On `fm1-live` 0.5.1 with the UC25HQ80 selected, Clipper 1.3 boots and identifies itself but sends no package requests after the upgrade command. Clipper 1.3.1 and Felucca 1.8.2 each requested 18 package chunks and reached the staging success exchange when served a verified release of the other firmware. After the watchdog reset, the emulator enumerated the original app again instead of the updater. Treat those runs as **staging verified, installer handoff unverified**. The emulator's reset path restores the original CPU boot state. [Emulator reset code](https://github.com/joakimeriksson/fm1-emu/blob/v0.5.1/crates/fm1-soc/src/lib.rs)
+
+The stock headless emulator can repeat the first-request check. It sends the identity query and then the updater command over virtual USB. On a compatible package, look for a request for the first 512 bytes after the upgrade command. This probe does not serve any package bytes.
+
+```sh
+FM1_BENCH_KEYS='' FM1_USB_SEND='1400:F0003245000000407FF7;2500:F02224357FF7' \
+  /path/to/fm1-live --fwsc /path/to/firmware.fwsc --flash-chip uc25hq80 --usb --shot 6200
+```
+
+### Remaining work
+
+The Firmware Hub lists [a second, QEMU-based FM-1 emulator](https://thefirmwarehub.com/tools/#emulators). Its [architecture documentation](https://github.com/simonjohansson/fm1-emulator/blob/main/docs/architecture.md) excludes ROM/SPL execution and lists USB MIDI as incomplete or unverified. The checkout reviewed on December 5, 2026 returns the original Puya JEDEC ID from its NOR model. It cannot establish the newer-chip updater handoff in its current form. For a physical validation run, use M-Flasher to make the full backup in download mode, then exercise the firmware's normal updater and verify that the replacement boots. Keep the [Firmware Hub's Mac recovery instructions](https://thefirmwarehub.com/tools/rescue/) available for that test.
 
 1. Keep the scan in [`src/firmware_compat.rs`](../src/firmware_compat.rs) and verify it against local packages with known behavior as fixtures become available.
 2. Integrate it with `Session::plan_firmware` and write admission in [`src/ops.rs`](../src/ops.rs). Reuse the existing preview and confirmation in [`src/controller.rs`](../src/controller.rs) and [`src/ui.rs`](../src/ui.rs), and enforce the same decision in [`src/cli.rs`](../src/cli.rs). Keep the scope to FM-1 firmware installs in the native app. Bootloader installs are a separate flow.
