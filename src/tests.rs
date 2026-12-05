@@ -238,6 +238,35 @@ fn fm1_session(flash: Vec<u8>, name: &str) -> Session<FakeFlash> {
 }
 
 #[test]
+fn clipper_replacement_requires_the_reviewed_package_and_newer_chip() {
+    use crate::firmware_compat::ClipperRelease::V131;
+
+    let old = need!("clipper-1.3.fwsc");
+    let fixed = need!("clipper-1.3.1.fwsc");
+    let mut s = fm1_session(image_016(b"FM-1_016"), "1234567890abcdef");
+    assert!(s.plan_firmware(&old).unwrap().replacement.is_none());
+    s.dev.id = FM1.other_flash[0];
+    assert_eq!(s.plan_firmware(&old).unwrap().replacement, Some(V131));
+    let replacement = s.plan_firmware(&fixed).unwrap();
+    assert!(replacement.replacement.is_none());
+    assert!(replacement.emulation.is_some());
+    assert!(replacement.needs_chip_ack());
+    assert_ne!(replacement.target, s.plan_firmware(&old).unwrap().target);
+
+    std::fs::create_dir_all(&s.backup_dir).unwrap();
+    let path = s.backup_dir.join("renamed-release.fwsc");
+    let mut tampered = fixed.clone();
+    tampered[0] ^= 1;
+    std::fs::write(&path, tampered).unwrap();
+    assert!(V131.read_verified(&path).is_err());
+    assert!(V131.find_in(&s.backup_dir).is_none());
+    std::fs::write(&path, &fixed).unwrap();
+    assert_eq!(V131.read_verified(&path).unwrap(), fixed);
+    assert_eq!(V131.find_in(&s.backup_dir), Some(path));
+    std::fs::remove_dir_all(&s.backup_dir).unwrap();
+}
+
+#[test]
 fn firmware_inspector_keeps_app_and_update_loader_evidence_separate() {
     use crate::firmware_compat::Inspection;
 

@@ -52,6 +52,19 @@ The [inspection script](../scripts/inspect-firmware.sh) runs without a connected
 
 ## Optional compatible build
 
+The native app offers the maker's Clipper 1.3.1 release when the reviewed
+package matches the Clipper 1.3 SHA-256 and the connected chip is UC25HQ80.
+It searches the selected package's folder, verifies the candidate against
+the tested 1.3.1 SHA-256, and opens a new review. A file picker handles
+packages in another folder. The new review starts with a fresh acknowledgement
+and emulator status. Source patching and network downloads are future work.
+
+Mac GUI acceptance on December 5, 2026 used a connected UC25HQ80 FM-1.
+**Use 1.3.1** located the package next to 1.3 and opened a fresh review
+automatically. A fresh autosave test passed from that review, and the
+acceptance run ended before writing. The fixture test rejected a modified copy and
+confirmed that the original Puya chip receives no replacement offer.
+
 Put this before confirmation, so the preview and backup are tied to the package the user will actually install. Start by offering a maker-provided compatible release of the same project. For example, Felucca documents newer-chip support starting with 1.8.2. Show the exact replacement version before the user selects it. [Felucca release guidance](https://github.com/hugelton/Felucca)
 
 When the user needs the original release's behavior, add support one firmware family at a time:

@@ -6,6 +6,7 @@
 use crate::boards::{BOARDS, CHIP_KEY, flash_text};
 use crate::cli::default_backup_dir;
 use crate::emulator;
+use crate::firmware_compat::ClipperRelease;
 use crate::formats::SECTOR;
 use crate::jl::{Connection, Flash};
 use crate::ops::{Error, Event, Plan, Session, bundled_bootloader};
@@ -88,6 +89,7 @@ pub struct PlanView {
     pub revision: u64,
     pub needs_chip_ack: bool,
     pub can_emulate: bool,
+    pub replacement: Option<ClipperRelease>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +150,7 @@ pub struct Shared {
     // the user's choices
     pub mode: Mode,
     pub files: HashMap<&'static str, PathBuf>,
+    firmware_release: Option<ClipperRelease>,
     /// Restore: the unit keeps its own bootloader.
     pub keep_boot: bool,
     pub recovering: bool,
@@ -240,6 +243,7 @@ impl Controller {
                 open_version: open_version.clone(),
                 mode: Mode::Firmware,
                 files: HashMap::new(),
+                firmware_release: None,
                 keep_boot: false,
                 recovering: false,
                 boot_source: BootSource::Open,
@@ -605,12 +609,12 @@ impl Controller {
     // ---- planning ----
 
     fn replan_now(&self) {
-        let (mode, files, keep_boot, recovering, src, revision) = {
+        let (mode, files, firmware_release, keep_boot, recovering, src, revision) = {
             let s = self.shared.lock().unwrap();
             // (choices change under this lock)
             let revision = self.choices.load(Ordering::SeqCst);
             self.planned.store(revision, Ordering::SeqCst);
-            (s.mode, s.files.clone(), s.keep_boot, s.recovering, s.boot_source, revision)
+            (s.mode, s.files.clone(), s.firmware_release, s.keep_boot, s.recovering, s.boot_source, revision)
         };
         let guard = self.unit.lock().unwrap();
         let Some(unit) = guard.as_ref() else { return };
@@ -619,7 +623,8 @@ impl Controller {
             c.with(|s| {
                 s.marks.clear();
                 s.plan = Some(PlanView { kind: PlanKind::Need, title: what.into(), count: 0, ranges: String::new(),
-                                         short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false, can_emulate: false });
+                                         short: String::new(), notes: vec![], warnings: vec![], ready: false, revision,
+                                         needs_chip_ack: false, can_emulate: false, replacement: None });
             });
         };
         let read = |k: &str| -> Option<Result<Vec<u8>, Error>> {
@@ -634,7 +639,7 @@ impl Controller {
                     s.plan = Some(PlanView { kind: PlanKind::Backup, title: "Save a full backup".into(), count: 0,
                         ranges: "0x00000-0xFFFFF".into(), short: String::new(),
                         notes: vec![format!("Reads all 256 sectors (1 MiB) into {dir}; writes nothing to the unit.")],
-                        warnings: vec![], ready: true, revision, needs_chip_ack: false, can_emulate: false });
+                        warnings: vec![], ready: true, revision, needs_chip_ack: false, can_emulate: false, replacement: None });
                 });
                 return;
             }
@@ -652,10 +657,14 @@ impl Controller {
                     })
                 }
             },
-            Mode::Firmware => match read("firmware") {
-                None => return need(self, "Choose a firmware package (.fwsc)"),
-                Some(d) => d.and_then(|d| unit.plan_firmware(&d)),
-            },
+            Mode::Firmware => {
+                let Some(path) = files.get("firmware") else { return need(self, "Choose a firmware package (.fwsc)") };
+                let raw = match firmware_release {
+                    Some(release) => release.read_verified(path),
+                    None => read("firmware").unwrap(),
+                };
+                raw.and_then(|raw| unit.plan_firmware(&raw))
+            }
             Mode::Bootloader => match src {
                 BootSource::Open => unit.plan_bootloader(None, None),
                 BootSource::Stock => match read("stock") {
@@ -680,7 +689,8 @@ impl Controller {
                 };
                 let view = PlanView { kind: PlanKind::Write, title: plan.title.clone(), count: plan.sectors.len(),
                     ranges, short, notes: plan.notes.clone(), warnings: plan.warnings.clone(), ready: !plan.sectors.is_empty(),
-                    revision, needs_chip_ack: plan.needs_chip_ack(), can_emulate: plan.emulation.is_some() };
+                    revision, needs_chip_ack: plan.needs_chip_ack(), can_emulate: plan.emulation.is_some(),
+                    replacement: plan.replacement };
                 let marks = plan.sectors.iter().map(|a| (a / SECTOR, Mark::Change)).collect();
                 if !plan.sectors.is_empty() {
                     self.log(format!("Plan: {} · {} sectors · {}", plan.title, plan.sectors.len(), view.short));
@@ -698,7 +708,8 @@ impl Controller {
                 self.with(|s| {
                     s.marks.clear();
                     s.plan = Some(PlanView { kind: PlanKind::Refused, title: text.clone(), count: 0, ranges: String::new(),
-                                             short: String::new(), notes: vec![], warnings: vec![], ready: false, revision, needs_chip_ack: false, can_emulate: false });
+                                             short: String::new(), notes: vec![], warnings: vec![], ready: false, revision,
+                                             needs_chip_ack: false, can_emulate: false, replacement: None });
                     s.alert = Some((AlertKind::Refused, text));
                 });
             }
@@ -799,6 +810,9 @@ impl Controller {
                     if kind == FileKind::Restore {
                         s.recovering = false;
                     }
+                    if kind == FileKind::Firmware {
+                        s.firmware_release = None;
+                    }
                     s.files.insert(file_key(kind), p);
                 }
                 c.picking.fetch_sub(1, Ordering::SeqCst);
@@ -841,11 +855,45 @@ impl Controller {
         });
     }
 
+    fn current_firmware_review(&self, s: &Shared, revision: u64) -> bool {
+        s.phase == Phase::Ready && s.mode == Mode::Firmware && self.picking.load(Ordering::SeqCst) == 0
+            && self.choices.load(Ordering::SeqCst) == revision
+            && self.planned.load(Ordering::SeqCst) == revision
+            && s.plan.as_ref().is_some_and(|p| p.ready && p.revision == revision)
+    }
+
+    pub fn choose_replacement(&self, revision: u64, release: ClipperRelease) {
+        self.work_if("choosing a compatible release", |s| {
+            self.current_firmware_review(s, revision) && s.plan.as_ref().and_then(|p| p.replacement) == Some(release)
+        }, move |c| {
+            let path = c.with(|s| s.files.get("firmware").cloned());
+            let folder = path.as_deref().and_then(Path::parent).unwrap_or_else(|| Path::new("."));
+            let replacement = release.find_in(folder).or_else(|| rfd::FileDialog::new()
+                .set_title(format!("Choose the official {} firmware package", release.title()))
+                .set_directory(folder).add_filter("Firmware packages", &["fwsc"]).pick_file());
+            let Some(replacement) = replacement else { return Ok(()) };
+            release.read_verified(&replacement)?;
+            let selected = c.with(|s| {
+                if !c.current_firmware_review(s, revision) {
+                    return false;
+                }
+                c.choices.fetch_add(1, Ordering::SeqCst);
+                s.files.insert("firmware", replacement);
+                s.firmware_release = Some(release);
+                s.emulation = None;
+                true
+            });
+            if selected {
+                c.log(format!("Selected {}. Package SHA-256 matches the tested release.", release.title()));
+                c.replan_now();
+            }
+            Ok(())
+        });
+    }
+
     pub fn run_emulation(&self, revision: u64) {
         self.work_if("emulator preflight", |s| {
-            s.phase == Phase::Ready && self.picking.load(Ordering::SeqCst) == 0
-                && self.choices.load(Ordering::SeqCst) == revision
-                && s.plan.as_ref().is_some_and(|p| p.ready && p.can_emulate && p.revision == revision)
+            self.current_firmware_review(s, revision) && s.plan.as_ref().is_some_and(|p| p.can_emulate)
         }, move |c| {
             let test = c.plan.lock().unwrap().as_ref().and_then(|p| p.emulation);
             let firmware = c.with(|s| s.files.get("firmware").cloned());

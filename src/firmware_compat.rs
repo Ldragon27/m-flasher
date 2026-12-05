@@ -1,7 +1,70 @@
 //! Read-only JEDEC ID inspection of an FM-1 firmware package.
 
 use crate::boards::FM1;
-use crate::formats::{BOOT_AREA, Package, app_read, app_table, crc16};
+use crate::formats::{BOOT_AREA, Package, app_read, app_table, crc16, sha256_hex};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipperRelease {
+    V13,
+    V131,
+}
+
+impl ClipperRelease {
+    pub fn sha256(self) -> &'static str {
+        match self {
+            Self::V13 => "cb976dff03c73032d1265be2a925bf0ec703565096c03aba3c72a818ab4628f1",
+            Self::V131 => "b29d53498a7bc40eb6d8409270b15b53576a6d116c2839217ac6210bf96e752a",
+        }
+    }
+
+    pub fn detect(raw: &[u8]) -> Option<Self> {
+        let digest = sha256_hex(raw);
+        [Self::V13, Self::V131].into_iter().find(|release| release.sha256() == digest)
+    }
+
+    pub fn replacement(self, flash_id: u32) -> Option<Self> {
+        (self == Self::V13 && flash_id == FM1.other_flash[0]).then_some(Self::V131)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::V13 => "Clipper 1.3",
+            Self::V131 => "Clipper 1.3.1",
+        }
+    }
+
+    fn package_len(self) -> usize {
+        match self {
+            Self::V13 => 610_072,
+            Self::V131 => 610_105,
+        }
+    }
+
+    pub fn read_verified(self, path: &Path) -> Result<Vec<u8>, crate::ops::Error> {
+        let io = |e| crate::ops::Error::Io(format!("cannot read {}: {e}", path.display()));
+        let file = std::fs::File::open(path).map_err(io)?;
+        let len = self.package_len();
+        let mut raw = Vec::with_capacity(len);
+        file.take(len as u64 + 1).read_to_end(&mut raw).map_err(io)?;
+        if raw.len() == len && sha256_hex(&raw) == self.sha256() {
+            Ok(raw)
+        } else {
+            Err(crate::ops::Error::Refused(format!(
+                "{} does not match the SHA-256 of the tested {} release.", path.display(), self.title())))
+        }
+    }
+
+    pub fn find_in(self, folder: &Path) -> Option<PathBuf> {
+        std::fs::read_dir(folder).ok()?.flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter(|entry| entry.metadata().is_ok_and(|meta| meta.len() == self.package_len() as u64))
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fwsc"))
+                && self.read_verified(path).is_ok())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChipIds {

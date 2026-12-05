@@ -177,6 +177,17 @@ m-flasher test-firmware Clipper.fwsc --chip uc25hq80 --emulator /path/to/fm1-liv
 
 Use `--chip p25q80` to check the original chip.
 
+### Select the compatible Clipper release
+
+On an FM-1 with the newer flash chip, reviewing the exact Clipper 1.3
+release offers **Use 1.3.1**. Get the official `.fwsc` from the
+[Clipper 1.3.1 release page](https://github.com/isod89/clipper-fm1/releases/tag/v1.3.1).
+Keep both packages in the same folder for automatic lookup, or choose the
+downloaded replacement in the file picker. M-Flasher checks its SHA-256
+against the tested release, then opens a fresh review. Run **Test Autosave**
+again on the replacement before deciding whether to continue to the write
+confirmation.
+
 ### Recover an interrupted FM-1 install
 
 Reconnect the same FM-1 in ROM download mode. If M-Flasher finds a partial

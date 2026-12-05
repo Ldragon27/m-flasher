@@ -69,6 +69,7 @@ pub struct App {
     nudged: f64,
     /// m-bootloader was accepted when recommended: its review opens once planned.
     review_when_planned: bool,
+    review_replacement_for: Option<u64>,
     /// The port chosen in the Port dialog.
     port_pick: String,
     fonts: crate::fonts::Fonts,
@@ -88,7 +89,7 @@ impl App {
         // MFLASHER_DIALOG=about opens the About dialog at start (for screenshots)
         let dialog = if std::env::var("MFLASHER_DIALOG").as_deref() == Ok("about") { Dialog::About } else { Dialog::None };
         App { ctl: Controller::new(cc.egui_ctx.clone()), dialog, noise: None, nudged: f64::NEG_INFINITY, review_when_planned: false,
-              port_pick: String::new(), fonts }
+              review_replacement_for: None, port_pick: String::new(), fonts }
     }
 }
 
@@ -156,6 +157,13 @@ impl eframe::App for App {
                 self.dialog = Dialog::Review { revision: plan.revision, chip_acknowledged: false };
             }
             self.review_when_planned = false;
+        }
+        if !st.busy && let Some(previous) = self.review_replacement_for.take()
+            && matches!(self.dialog, Dialog::Review { revision, .. } if revision == previous)
+            && st.mode == Mode::Firmware && st.phase == Phase::Ready && st.alert.is_none()
+            && let Some(plan) = st.plan.as_ref().filter(|p| p.ready && p.revision != previous)
+        {
+            self.dialog = Dialog::Review { revision: plan.revision, chip_acknowledged: false };
         }
         let modal = self.dialog != Dialog::None || st.alert.is_some() || st.suggest_boot.is_some();
         let active = !modal && !busy; // clicks allowed
@@ -742,6 +750,10 @@ impl App {
                     } else if plan.needs_chip_ack {
                         b.push((crate::emulator::UNSUPPORTED.into(), DIM));
                     }
+                    if let Some(release) = plan.replacement {
+                        b.push((format!("{} is available from the maker for this chip. Its autosave passed in the emulator.", release.title()), MINT));
+                        buttons.push(("USE 1.3.1", 12));
+                    }
                     b.push((match &st.backup_saved {
                         _ if st.mode == Mode::Firmware => "A full backup is checked or saved before writing. Every write is verified.".into(),
                         Some(n) => format!("Backup of this session: {n}; everything written is read back and verified."),
@@ -749,10 +761,11 @@ impl App {
                     }, MINT));
                     b.push(("Do not unplug or switch off the unit while it writes.".into(), BAD));
                     if plan.can_emulate && st.busy {
-                        ("EMULATOR PREFLIGHT", b, vec![("CLOSE", 0)])
+                        let title = if self.review_replacement_for.is_some() { "SELECTING RELEASE" } else { "EMULATOR PREFLIGHT" };
+                        (title, b, vec![("CLOSE", 0)])
                     } else if plan.needs_chip_ack && !chip_acknowledged {
                         b.push(("Check the maker's chip support. Continue only if you accept the risk of lost saves or failed updates.".into(), WARN));
-                        buttons.push(("CONTINUE TO REVIEW", 10));
+                        buttons.push((if plan.replacement.is_some() { "CONTINUE" } else { "CONTINUE TO REVIEW" }, 10));
                         ("CHIP SUPPORT UNVERIFIED", b, buttons)
                     } else {
                         buttons.push(("WRITE", 2));
@@ -870,6 +883,13 @@ impl App {
                 } else if *code == 11 {
                     if let Dialog::Review { revision, .. } = self.dialog {
                         ctl.run_emulation(revision);
+                    }
+                } else if *code == 12 {
+                    if let Dialog::Review { revision, .. } = self.dialog
+                        && let Some(release) = st.plan.as_ref().filter(|p| p.revision == revision).and_then(|p| p.replacement)
+                    {
+                        self.review_replacement_for = Some(revision);
+                        ctl.choose_replacement(revision, release);
                     }
                 } else {
                     match code {

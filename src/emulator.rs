@@ -1,13 +1,11 @@
 //! Runs the existing Clipper autosave scenario against an exact release.
 
 use crate::boards::FM1;
-use crate::formats::sha256_hex;
+use crate::firmware_compat::ClipperRelease;
 use std::path::Path;
 use std::process::Command;
 
 const SCENARIO: &str = include_str!("../scripts/test-clipper-autosave.py");
-const CLIPPER_13: &str = "cb976dff03c73032d1265be2a925bf0ec703565096c03aba3c72a818ab4628f1";
-const CLIPPER_131: &str = "b29d53498a7bc40eb6d8409270b15b53576a6d116c2839217ac6210bf96e752a";
 pub const UNSUPPORTED: &str = "No autosave scenario covers this exact firmware package and chip.";
 
 #[derive(Clone, Copy, Debug)]
@@ -63,12 +61,11 @@ pub struct Report {
 
 impl Test {
     pub fn for_package(raw: &[u8], chip: Chip) -> Option<Self> {
-        let digest = match sha256_hex(raw).as_str() {
-            CLIPPER_13 => CLIPPER_13,
-            CLIPPER_131 => CLIPPER_131,
-            _ => return None,
-        };
-        Some(Self { digest, chip })
+        Some(Self::for_release(ClipperRelease::detect(raw)?, chip))
+    }
+
+    pub fn for_release(release: ClipperRelease, chip: Chip) -> Self {
+        Self { digest: release.sha256(), chip }
     }
 
     pub fn run(self, firmware: &Path, emulator: &Path) -> Report {

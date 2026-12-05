@@ -12,7 +12,7 @@ use crate::formats::{
     AppStatus, BOOT_AREA, Package, SECTOR, app_files_status, crc32, app_table, bankcb_check, bootloader_identity,
     build_boot_area, build_short_boot_area, check_boot_area, config_cut_short, config_sys_clk, reads_config, sha256_hex, stored_bootloader,
 };
-use crate::firmware_compat::Inspection;
+use crate::firmware_compat::{ClipperRelease, Inspection};
 use crate::jl::{Flash, Show};
 use crate::scsi::ScsiError;
 use std::fmt;
@@ -86,6 +86,7 @@ pub struct Plan {
     source_sha256: String,
     recovery_backup: Option<PathBuf>,
     pub emulation: Option<crate::emulator::Test>,
+    pub replacement: Option<ClipperRelease>,
 }
 
 impl Plan {
@@ -105,7 +106,7 @@ impl Plan {
             }
         }
         Ok(Plan { title, target, allowed, notes, warnings, sectors, chip_preflight: false,
-                  source_sha256: sha256_hex(current), recovery_backup: None, emulation: None })
+                  source_sha256: sha256_hex(current), recovery_backup: None, emulation: None, replacement: None })
     }
 
     pub fn recovery_backup(&self) -> Option<&Path> {
@@ -418,8 +419,11 @@ impl<F: Flash> Session<F> {
         let mut plan = Plan::new(format!("Install firmware {}", pkg.identity), &self.flash, target, allowed, notes, warnings)?;
         if board.key == "fm1" {
             let flash_id = self.dev.flash_id();
-            plan.emulation = crate::emulator::Chip::from_jedec(flash_id)
-                .and_then(|chip| crate::emulator::Test::for_package(raw, chip));
+            if let Some(release) = ClipperRelease::detect(raw) {
+                plan.replacement = release.replacement(flash_id);
+                plan.emulation = crate::emulator::Chip::from_jedec(flash_id)
+                    .map(|chip| crate::emulator::Test::for_release(release, chip));
+            }
             let inspection = Inspection::read(&pkg, key);
             plan.notes.push(format!("Connected flash: {}. Firmware package scan:", flash_text(flash_id)));
             plan.notes.extend(inspection.evidence());
