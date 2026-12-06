@@ -101,7 +101,7 @@ The December 5, 2026 Mac GUI backup-only acceptance run saved a full
 sidecar recorded a flash UID and the `0xB36014` JEDEC ID. An independent
 SHA-256 calculation matched the sidecar. The GUI accepted the backup in
 the same session and reported zero sectors to write. The run stopped at
-that preview. Physical erase, restore, and reboot verification are pending.
+that preview.
 
 With Lorenzo's approval, the Mac GUI then installed the verified Clipper
 1.3.1 package on that unit. It recorded the pre-install backup and verified
@@ -109,6 +109,17 @@ all 143 application sectors at `0x04000..0x93000` (exclusive upper bound)
 after writing. The bootloader region was outside the write plan.
 Lorenzo confirmed that Clipper booted and that a working-patch edit
 persisted across a physical power cycle.
+
+With Clipper running, **Choose its MIDI port** → **Clipper** → **Send Message**
+switched the FM-1 into download mode. The first macOS USB connection failed
+while the device was switching modes. Reopening M-Flasher with the FM-1 still
+powered and connected established a fresh session. The GUI saved a full backup
+of the Clipper state, restored stock FM-1 015 from the pre-install backup, and
+read back and verified all 145 changed sectors (`0x04000–0x92FFF`,
+`0x9F000–0x9FFFF`, and `0xFE000–0xFEFFF`). A later macOS USB check saw the
+device enumerate as `FM-1` in normal mode. A fresh full-flash comparison
+against the original backup and a hands-on stock control check were not
+recorded.
 
 Offer **Restore pre-install backup** after a write failure and in the recent backups view after restart. Keep the reference across reconnects using the existing backup sidecar and unit ID when available. Reopen the unit in ROM download mode, freshly read the flash, and run the existing restore planner and checksum check. Show the chosen backup and require restore confirmation. When a backup's unit identity is uncertain, leave selection and confirmation with the user.
 
@@ -130,8 +141,9 @@ written image.
 The simulated NOR tests cover USB loss after erase, a second interruption
 during restore, missing or changed backups, the wrong unit or chip, and
 changes outside the recorded sectors. The restore test compares all flash
-bytes with the pre-install backup. Recovery on a physical FM-1 and a
-post-install boot check remain to be verified.
+bytes with the pre-install backup. Interrupted-install recovery has been
+exercised in the simulator. The physical test above exercised the standard
+full-backup restore after a completed installation.
 
 ### Emulated Clipper regression
 
@@ -163,6 +175,32 @@ On December 5, 2026, the Mac GUI detected the connected FM-1's newer
 reported a failure for Clipper 1.3 and a pass for 1.3.1. Selecting the second
 package reset the first result. After the pass, the GUI showed a separate
 write confirmation. The acceptance test stopped before any flash write.
+
+### FM-1+VA Version 102 preset persistence
+
+The December 5, 2026 offline run inspected the supplied `FM-1+VA-102.fwsc`
+(`FM-1_102`, SHA-256
+`7b169a69b30570581d0ebc7b44851e3e08898d2956ade155363bcf18fac5c348`). The
+scanner found neither supported chip ID as a full 32-bit constant in
+`app.bin` or the packaged `ota.bin`. The built-in Clipper scenario does
+not cover this package.
+
+In fm1-live 0.5.1, the firmware booted on both P25Q80 and UC25HQ80. Each
+test started from a copy of that chip model's initialized emulated flash.
+On preset 001, the scripted input `2500:e1:+7,3100:SAVE,3400:SAVE^`
+changed Release from 23 to 25. After a fresh emulator launch with the
+saved flash, the screen still showed 25. The edit-only control reverted
+to 23 and left the flash unchanged. The saved image differed from the
+idle control in sectors `0xEE000` and `0xFA000` on both chip models. This
+run verified preset persistence in emulation.
+
+The same unmodified package was then installed through the Mac GUI on the
+physical `0xB36014` FM-1 running stock 015. M-Flasher saved a full stock
+backup before writing, read back and verified all 182 changed sectors
+(`0x04000–0xB9FFF`), and identified the result as `FM-1 102 (Baud Girl)`.
+The backup's SHA-256 matched its sidecar. Normal boot, preset persistence
+on physical hardware, and the firmware's normal updater were pending at
+write verification.
 
 ### Emulated updater staging
 
